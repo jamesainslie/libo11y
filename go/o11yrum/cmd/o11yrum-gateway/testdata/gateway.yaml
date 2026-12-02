@@ -42,6 +42,10 @@ apps:
     # sourcemaps:
     #   namespace: shop-mobile
     #   upload_token_file: /run/secrets/shop-mobile-sourcemaps
+    # dSYM uploads and native symbolication are off unless enabled. They
+    # need an object store.
+    # dsyms:
+    #   enabled: true
     # Session replay needs an object store. The gateway masks all
     # recorded text unless unmasked_text is set.
     # replay:
@@ -57,7 +61,11 @@ apps:
 # sourcemaps:
 #   max_upload_bytes: 33554432
 # dsyms:
-#   max_upload_bytes: 268435456
+#   # Fits a typical React Native app's main dSYM (the Expo fixture's is
+#   # 103 MiB). Indexing takes several times this in memory.
+#   max_upload_bytes: 134217728
+#   # Uploads one gateway indexes at once. Others wait.
+#   max_concurrent: 1
 # replay:
 #   max_body_bytes: 1048576
 #   max_decompressed_bytes: 16777216

@@ -121,7 +121,7 @@ func putFixtureIndex(t *testing.T, store ObjectStore, namespace, file string) st
 	if err != nil || len(slices) != 1 {
 		t.Fatalf("%d slices, %v", len(slices), err)
 	}
-	ix, err := dsym.Build(slices[0].Data)
+	ix, err := dsym.Build(context.Background(), slices[0].Data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,9 +329,10 @@ func TestSymbolicateNativeBudget(t *testing.T) {
 	}
 }
 
-// TestSymbolicateNativeUncacheableIndexReadOncePerBatch checks an index
-// too large for the cache is still read at most once per batch.
-func TestSymbolicateNativeUncacheableIndexReadOncePerBatch(t *testing.T) {
+// TestSymbolicateNativeUncacheableIndexIsRememberedTooLarge checks an
+// index too large for the cache is read once and then remembered as too
+// large, so batches naming its UUID never read and decode it again.
+func TestSymbolicateNativeUncacheableIndexIsRememberedTooLarge(t *testing.T) {
 	store := newMemStore()
 	key := putFixtureIndex(t, store, "shop-web", "crash-arm64.dwarf")
 	cfg := testSymCfg
@@ -346,12 +347,16 @@ func TestSymbolicateNativeUncacheableIndexReadOncePerBatch(t *testing.T) {
 		lr.Attributes().PutStr(keyErrorBinaryImages, images)
 	}
 	s.logs(context.Background(), "shop-web", "shop-web", ld)
+	stack, _ := nativeStack(0x100000000)
+	for range 2 {
+		s.logs(context.Background(), "shop-web", "shop-web", ld)
+	}
 	if n := store.getCount(key); n != 1 {
-		t.Fatalf("%d reads of one index in one batch", n)
+		t.Fatalf("%d reads of one too large index over three batches", n)
 	}
 	for i := range records.Len() {
-		if got, _ := records.At(i).Attributes().Get(keyExcStacktrace); got.Str() != wantNativeStack(0x100000000) {
-			t.Fatalf("record %d: %q", i, got.Str())
+		if got, _ := records.At(i).Attributes().Get(keyExcStacktrace); got.Str() != stack {
+			t.Fatalf("record %d resolved through an index too large for the cache: %q", i, got.Str())
 		}
 	}
 }

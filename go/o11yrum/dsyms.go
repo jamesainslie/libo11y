@@ -19,10 +19,6 @@ type dsymImage struct {
 	Key  string `json:"key"`
 }
 
-// maxConcurrentDsymUploads is how many dSYM uploads one gateway reads and
-// indexes at once.
-const maxConcurrentDsymUploads = 2
-
 // builtSlice is one slice of an upload with its index built.
 type builtSlice struct {
 	slice dsym.Slice
@@ -44,6 +40,11 @@ func (h *Handler) serveDsymUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	label := a.cfg.ServiceName
+	if !a.cfg.Dsyms.Enabled {
+		h.tel.dsymUpload(ctx, label, uploadBadRequest)
+		http.Error(w, "dSYM uploads are off for this app; set apps[].dsyms.enabled", http.StatusForbidden)
+		return
+	}
 	if !validSegment(a.namespace) {
 		h.tel.dsymUpload(ctx, label, uploadBadRequest)
 		http.Error(w, "the app has no usable sourcemaps.namespace", http.StatusBadRequest)
@@ -68,7 +69,7 @@ func (h *Handler) serveDsymUpload(w http.ResponseWriter, r *http.Request) {
 		refuseBody(w, err, "the dSYM", limit)
 		return
 	}
-	built, err := buildSlices(ctx, body)
+	built, err := buildSlices(ctx, body, h.cfg.Symbolication.CacheBytes)
 	if ctx.Err() != nil {
 		h.tel.dsymUpload(ctx, label, uploadBadRequest)
 		return
@@ -107,10 +108,11 @@ func (h *Handler) serveDsymUpload(w http.ResponseWriter, r *http.Request) {
 
 // buildSlices splits an upload into slices and indexes each one with an
 // LC_UUID and DWARF, skipping the others. It fails when the body is not
-// Mach-O, when a slice's DWARF cannot be read, or when no slice
-// qualifies. A UUID seen twice is kept once. It stops between slices
-// once ctx ends.
-func buildSlices(ctx context.Context, body []byte) ([]builtSlice, error) {
+// Mach-O, when a slice's DWARF cannot be read or is compressed, when an
+// index would need more memory than cacheBytes (symbolication could not
+// keep it), or when no slice qualifies. A UUID seen twice is kept once.
+// It stops once ctx ends.
+func buildSlices(ctx context.Context, body []byte, cacheBytes int64) ([]builtSlice, error) {
 	parts, err := dsym.Slices(body)
 	if err != nil {
 		if errors.Is(err, dsym.ErrNotMachO) {
@@ -128,9 +130,12 @@ func buildSlices(ctx context.Context, body []byte) ([]builtSlice, error) {
 			continue
 		}
 		seen[s.UUID] = true
-		ix, err := dsym.Build(s.Data)
+		ix, err := dsym.Build(ctx, s.Data)
 		if err != nil {
 			return nil, fmt.Errorf("the %s slice %s: %w", s.Arch, dsym.FormatUUID(s.UUID), err)
+		}
+		if size := ix.Size(); size > cacheBytes {
+			return nil, fmt.Errorf("the %s slice %s: its symbol index needs %d bytes of memory, more than symbolication.cache_bytes (%d); raise it", s.Arch, dsym.FormatUUID(s.UUID), size, cacheBytes)
 		}
 		out = append(out, builtSlice{slice: s, index: ix.Encode()})
 	}

@@ -26,9 +26,16 @@ func readDsymFixture(t *testing.T, name string) []byte {
 	return b
 }
 
-// dsymConfig caps dSYM uploads between the thin fixture files (about 14
-// KB) and the universal one (about 46 KB).
-const dsymConfig = uploadConfig + "dsyms: {max_upload_bytes: 20000}\n"
+// dsymEnabled turns dSYMs on for shop-web in an upload configuration.
+func dsymEnabled(yaml string) string {
+	return strings.Replace(yaml,
+		"    sourcemaps: {upload_token_file: token}\n",
+		"    sourcemaps: {upload_token_file: token}\n    dsyms: {enabled: true}\n", 1)
+}
+
+// dsymConfig turns dSYMs on for shop-web and caps uploads between the
+// thin fixture files (about 14 KB) and the universal one (about 46 KB).
+var dsymConfig = dsymEnabled(uploadConfig) + "dsyms: {max_upload_bytes: 20000}\n"
 
 func newDsymHandler(t *testing.T, yaml string, opts ...Option) (*Handler, string) {
 	t.Helper()
@@ -111,7 +118,7 @@ func TestDsymUploadStoresThinFile(t *testing.T) {
 
 func TestDsymUploadSplitsUniversalFile(t *testing.T) {
 	store := newMemStore()
-	h, _ := newDsymHandler(t, uploadConfig, WithObjectStore(store))
+	h, _ := newDsymHandler(t, dsymEnabled(uploadConfig), WithObjectStore(store))
 	resp := decodeDsymResponse(t, uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer secret-1", "", readDsymFixture(t, "crash-universal.dwarf")))
 	got := map[string]string{}
 	for _, im := range resp.Images {
@@ -323,8 +330,18 @@ func TestDsymsConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Dsyms.MaxUploadBytes != 256<<20 {
-		t.Fatalf("default max_upload_bytes %d", cfg.Dsyms.MaxUploadBytes)
+	if cfg.Dsyms.MaxUploadBytes != defaultDsymUploadBytes || cfg.Dsyms.MaxConcurrent != 1 {
+		t.Fatalf("defaults: max_upload_bytes %d, max_concurrent %d", cfg.Dsyms.MaxUploadBytes, cfg.Dsyms.MaxConcurrent)
+	}
+	if cfg.Apps[0].Dsyms.Enabled {
+		t.Fatal("dSYMs are on for an app that did not ask")
+	}
+	cfg, err = ParseConfig([]byte("dsyms: {max_concurrent: 3}\napps:\n  - {service_name: a, origins: [\"https://a\"], dsyms: {enabled: true}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Dsyms.MaxConcurrent != 3 || !cfg.Apps[0].Dsyms.Enabled {
+		t.Fatalf("max_concurrent %d, enabled %v", cfg.Dsyms.MaxConcurrent, cfg.Apps[0].Dsyms.Enabled)
 	}
 	cfg, err = ParseConfig([]byte("dsyms: {max_upload_bytes: 1048576}\n" + base))
 	if err != nil {
@@ -335,6 +352,7 @@ func TestDsymsConfig(t *testing.T) {
 	}
 	for yaml, want := range map[string]string{
 		"dsyms: {max_upload_bytes: -1}\n": "dsyms.max_upload_bytes must be positive",
+		"dsyms: {max_concurrent: -1}\n":   "dsyms.max_concurrent must be positive",
 		"dsyms: {max_bytes: 1}\n":         "max_bytes",
 	} {
 		if _, err := ParseConfig([]byte(yaml + base)); err == nil || !strings.Contains(err.Error(), want) {
@@ -351,8 +369,13 @@ func TestExampleConfigsStillLoad(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", p, err)
 		}
-		if cfg.Dsyms.MaxUploadBytes != 256<<20 {
+		if cfg.Dsyms.MaxUploadBytes != defaultDsymUploadBytes {
 			t.Errorf("%s: max_upload_bytes %d", p, cfg.Dsyms.MaxUploadBytes)
+		}
+		for _, a := range cfg.Apps {
+			if a.Dsyms.Enabled {
+				t.Errorf("%s: dSYMs on for %s", p, a.ServiceName)
+			}
 		}
 	}
 }
@@ -389,5 +412,83 @@ func TestDsymUploadWaitsForASlot(t *testing.T) {
 	}
 	if w := uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer secret-1", "", readDsymFixture(t, "crash-arm64.dwarf")); w.Code != http.StatusCreated {
 		t.Fatalf("status %d once a slot is free", w.Code)
+	}
+}
+
+// TestDsymsAreOptIn checks an app without dsyms.enabled accepts no dSYM
+// upload, after authentication so the answer reveals nothing to a
+// stranger, and gets no native symbolication from dSYMs already stored.
+func TestDsymsAreOptIn(t *testing.T) {
+	store := newMemStore()
+	h, _ := newDsymHandler(t, uploadConfig, WithObjectStore(store))
+	if w := uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer wrong", "", readDsymFixture(t, "crash-arm64.dwarf")); w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token: %d", w.Code)
+	}
+	w := uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer secret-1", "", readDsymFixture(t, "crash-arm64.dwarf"))
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "dsyms.enabled") {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	if len(store.objects) != 0 {
+		t.Fatalf("%d objects stored", len(store.objects))
+	}
+	key := putFixtureIndex(t, store, "shop-web", "crash-arm64.dwarf")
+	sink := &recordingSink{}
+	h2, _ := newDsymHandler(t, uploadConfig, WithObjectStore(store), WithSinks(sink))
+	stack, images := nativeStack(0x102a40000)
+	ld, lr := nativeLogs(stack, images)
+	lr.Attributes().PutStr("session.id", "s1")
+	lr.Attributes().PutStr("o11y.rum.view.id", "v1")
+	if w := send(h2, http.MethodPost, "/_o11y/v1/logs", "application/json", "https://shop.example", "203.0.113.5:1000", logsBody(t, ld)); w.Code != http.StatusOK {
+		t.Fatalf("ingest: %d %s", w.Code, w.Body)
+	}
+	got := sink.batches[0].Logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	if st := attrStr(t, got, keyExcStacktrace); st != stack {
+		t.Fatalf("an app without dSYMs had its stack rewritten:\n%s", st)
+	}
+	if n := store.getCount(key); n != 0 {
+		t.Fatalf("%d reads of an index for an app without dSYMs", n)
+	}
+	if len(attrStr(t, got, keyErrorFingerprint)) != 32 {
+		t.Fatal("no fingerprint")
+	}
+}
+
+// TestDsymUploadWaitsForOneSlotByDefault checks one upload is indexed at
+// a time unless dsyms.max_concurrent says otherwise.
+func TestDsymUploadWaitsForOneSlotByDefault(t *testing.T) {
+	h, _ := newDsymHandler(t, dsymConfig)
+	if cap(h.dsymSlots) != 1 {
+		t.Fatalf("%d slots", cap(h.dsymSlots))
+	}
+	h2, _ := newDsymHandler(t, dsymEnabled(uploadConfig)+"dsyms: {max_concurrent: 2}\n")
+	if cap(h2.dsymSlots) != 2 {
+		t.Fatalf("%d slots", cap(h2.dsymSlots))
+	}
+}
+
+// TestDsymUploadRefusesAnIndexLargerThanTheCache checks an upload whose
+// symbol index would not fit symbolication.cache_bytes is refused, since
+// symbolication could never keep it and would read it for every batch.
+func TestDsymUploadRefusesAnIndexLargerThanTheCache(t *testing.T) {
+	h, _ := newDsymHandler(t, dsymConfig+"symbolication: {cache_bytes: 64}\n")
+	w := uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer secret-1", "", readDsymFixture(t, "crash-arm64.dwarf"))
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "symbolication.cache_bytes") {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+}
+
+// TestDsymUploadRefusesCompressedDWARF checks a dSYM with zlib-compressed
+// debug sections is refused before it is inflated.
+func TestDsymUploadRefusesCompressedDWARF(t *testing.T) {
+	raw := bytes.Clone(readDsymFixture(t, "crash-arm64.dwarf"))
+	i := bytes.Index(raw, []byte("__debug_str\x00"))
+	if i < 0 {
+		t.Fatal("no __debug_str")
+	}
+	copy(raw[i:], "__zdebug_str")
+	h, _ := newDsymHandler(t, dsymConfig)
+	w := uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer secret-1", "", raw)
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "compressed") {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
 }

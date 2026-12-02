@@ -36,8 +36,10 @@ type SymbolicationConfig struct {
 	// Default 64.
 	CacheMaps int `yaml:"cache_maps"`
 	// CacheBytes caps the memory parsed maps and symbol indexes may hold.
-	// Default 268435456 (256 MiB). One larger than this is used but not
-	// kept, so it is read again for each batch that needs it.
+	// Default 268435456 (256 MiB). A source map larger than this is used
+	// but not kept, so it is read again for each batch that needs it. A
+	// symbol index larger than this is refused at upload, and one stored
+	// earlier is not used.
 	CacheBytes int64 `yaml:"cache_bytes"`
 	// CacheTTL is how long a parsed map is used before the store is read
 	// again. Default 10m. It bounds how long a gateway replica that did
@@ -116,11 +118,17 @@ type symbolicator struct {
 	maxFrames   int
 	maxValueLen int
 	batchBudget time.Duration
+	// native is the set of namespaces whose dSYMs are read; nil reads
+	// every namespace's.
+	native map[string]bool
 }
 
 // symbolicatorDeps are what a symbolicator needs besides its store and
 // configuration. Zero fields take a working default.
 type symbolicatorDeps struct {
+	// native is the set of namespaces whose dSYMs are read; nil reads
+	// every namespace's.
+	native map[string]bool
 	// maxValueLen caps a rewritten stack, as the attribute policy caps
 	// every string value. Zero leaves it uncapped.
 	maxValueLen int
@@ -150,6 +158,7 @@ func newSymbolicator(store ObjectStore, cfg SymbolicationConfig, d symbolicatorD
 		maxFrames:   cfg.MaxFrames,
 		maxValueLen: d.maxValueLen,
 		batchBudget: defaultBatchBudget,
+		native:      d.native,
 	}
 }
 
@@ -289,7 +298,11 @@ func (s *symbolicator) record(ctx context.Context, app string, tally frameTally)
 // service.version; any other has a JavaScript stack.
 func (s *symbolicator) resolve(ctx context.Context, rel release, attrs pcommon.Map, tally frameTally, budget *loadBudget) {
 	if images, ok := attrs.Get(keyErrorBinaryImages); ok && images.Type() == pcommon.ValueTypeStr {
-		s.resolveNative(ctx, rel.namespace, attrs, images.Str(), tally, budget)
+		ns := rel.namespace
+		if s.native != nil && !s.native[ns] {
+			ns = "" // the app has no dSYMs: frames are skipped, the fingerprint still set
+		}
+		s.resolveNative(ctx, ns, attrs, images.Str(), tally, budget)
 		return
 	}
 	var frames []stacktrace.Frame
@@ -712,6 +725,15 @@ func (c *mapCache) load(ctx context.Context, key string, fs *flightState, gen ui
 	if err != nil {
 		c.remember(key, fs, gen, nil, true)
 		return nil, err
+	}
+	// An index the cache cannot keep would be read and decoded again for
+	// every batch naming its UUID, which any client can send, so it is
+	// remembered as unusable instead. Uploads refuse such an index; this
+	// covers one stored under a larger cache_bytes. A source map too large
+	// to keep is still used, as before.
+	if isIndexKey(key) && v.Size() > c.maxB {
+		c.remember(key, fs, gen, nil, true)
+		return nil, fmt.Errorf("o11yrum: symbol index %s needs %d bytes, more than symbolication.cache_bytes (%d)", key, v.Size(), c.maxB)
 	}
 	c.remember(key, fs, gen, v, false)
 	return v, nil

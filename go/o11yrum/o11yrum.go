@@ -123,7 +123,7 @@ func NewHandler(opts ...Option) (*Handler, error) {
 		}
 	}
 	h.replaySlots = make(chan struct{}, cfg.Replay.MaxConcurrent)
-	h.dsymSlots = make(chan struct{}, maxConcurrentDsymUploads)
+	h.dsymSlots = make(chan struct{}, cfg.Dsyms.MaxConcurrent)
 	if h.reader, err = newReplayReader(h, cfg.resolvePath(cfg.Replay.ReadTokenFile)); err != nil {
 		return nil, err
 	}
@@ -135,6 +135,7 @@ func NewHandler(opts ...Option) (*Handler, error) {
 			tel:           h.tel,
 			log:           h.log,
 			now:           s.now,
+			native:        cfg.dsymNamespaces(),
 		})
 	}
 	for _, ac := range cfg.Apps {
@@ -150,6 +151,9 @@ func NewHandler(opts ...Option) (*Handler, error) {
 			if a.uploadToken, err = loadUploadToken(cfg.resolvePath(ac.Sourcemaps.UploadTokenFile)); err != nil {
 				return nil, fmt.Errorf("o11yrum: app %s: %w", ac.ServiceName, err)
 			}
+		}
+		if ac.Dsyms.Enabled && h.store == nil {
+			return nil, fmt.Errorf("o11yrum: app %s: dsyms.enabled needs an object store", ac.ServiceName)
 		}
 		if ac.Replay.Enabled {
 			a.replayNS = ac.replayNamespace()

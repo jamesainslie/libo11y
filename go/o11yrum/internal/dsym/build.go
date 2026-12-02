@@ -3,6 +3,7 @@ package dsym
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"debug/dwarf"
 	"debug/macho"
 	"errors"
@@ -24,11 +25,44 @@ const (
 // DW_AT_specification links a name lookup follows.
 const maxRefDepth = 8
 
+// ErrCompressed is returned for a file with zlib-compressed debug
+// sections. debug/macho would inflate such a section to whatever length
+// it declares, so a small upload could claim gigabytes. Apple's
+// toolchains never write them.
+var ErrCompressed = errors.New("dsym: compressed debug sections (__zdebug_* or ZLIB) are not supported")
+
+// ctxCheckEvery is how many DWARF entries Build reads between checks of
+// its context.
+const ctxCheckEvery = 4096
+
+// refuseCompressed reports ErrCompressed when any section is named
+// __zdebug_* or is a __debug_* section whose data starts with "ZLIB",
+// the two forms debug/macho inflates. It reads at most four bytes of
+// each section.
+func refuseCompressed(f *macho.File) error {
+	for _, s := range f.Sections {
+		switch {
+		case strings.HasPrefix(s.Name, "__zdebug"):
+			return ErrCompressed
+		case strings.HasPrefix(s.Name, "__debug") && s.Size >= 4:
+			var head [4]byte
+			if _, err := s.ReadAt(head[:], 0); err != nil {
+				return fmt.Errorf("dsym: reading section %s: %w", s.Name, err)
+			}
+			if string(head[:]) == "ZLIB" {
+				return ErrCompressed
+			}
+		}
+	}
+	return nil
+}
+
 // Build reads one thin Mach-O file with DWARF, such as the file in a
 // dSYM bundle's Contents/Resources/DWARF directory or one slice Slices
 // returned, and indexes its functions, inlined functions, line table and
-// symbol table.
-func Build(data []byte) (ix *Index, err error) {
+// symbol table. It refuses compressed debug sections, and stops with
+// ctx's error once ctx ends.
+func Build(ctx context.Context, data []byte) (ix *Index, err error) {
 	// debug/macho and debug/dwarf are meant to refuse malformed input with
 	// an error, but a panic deep in either must not take the caller down.
 	defer func() {
@@ -45,12 +79,21 @@ func Build(data []byte) (ix *Index, err error) {
 	if text == nil {
 		return nil, errors.New("dsym: no __TEXT segment")
 	}
+	if err := refuseCompressed(f); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	d, err := f.DWARF()
 	if err != nil {
 		return nil, fmt.Errorf("dsym: reading DWARF: %w", err)
 	}
-	b := &builder{d: d, base: text.Addr, strIdx: map[string]uint32{}, names: map[dwarf.Offset]string{}}
+	b := &builder{ctx: ctx, d: d, base: text.Addr, strIdx: map[string]uint32{}, names: map[dwarf.Offset]string{}}
 	if err := b.walk(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	b.symbols(f)
@@ -67,6 +110,7 @@ type node struct {
 }
 
 type builder struct {
+	ctx    context.Context
 	d      *dwarf.Data
 	base   uint64
 	strs   []string
@@ -92,7 +136,12 @@ func (b *builder) walk() error {
 	// stack holds, for each open DIE with children, the function its
 	// children are in.
 	var stack []*node
-	for {
+	for n := 0; ; n++ {
+		if n%ctxCheckEvery == 0 {
+			if err := b.ctx.Err(); err != nil {
+				return err
+			}
+		}
 		e, err := r.Next()
 		if err != nil {
 			return fmt.Errorf("dsym: reading DWARF: %w", err)
@@ -155,7 +204,12 @@ func (b *builder) unit(e *dwarf.Entry) (cu, error) {
 	u.files = lr.Files()
 	var le dwarf.LineEntry
 	var seq []lineRow
-	for {
+	for n := 1; ; n++ {
+		if n%ctxCheckEvery == 0 {
+			if err := b.ctx.Err(); err != nil {
+				return u, err
+			}
+		}
 		if err := lr.Next(&le); err != nil {
 			if errors.Is(err, io.EOF) {
 				break

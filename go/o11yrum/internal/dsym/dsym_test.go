@@ -2,6 +2,7 @@ package dsym
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -38,7 +39,7 @@ func buildFixture(t testing.TB, name string) *Index {
 	if len(slices) != 1 {
 		t.Fatalf("%d slices", len(slices))
 	}
-	ix, err := Build(slices[0].Data)
+	ix, err := Build(context.Background(), slices[0].Data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +218,7 @@ func TestDecodeRefusesBadInput(t *testing.T) {
 }
 
 func TestBuildRefusesNonDWARF(t *testing.T) {
-	if _, err := Build([]byte("nope")); err == nil {
+	if _, err := Build(context.Background(), []byte("nope")); err == nil {
 		t.Fatal("built an index from text")
 	}
 }
