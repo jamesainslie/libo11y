@@ -8,10 +8,45 @@
 /** Frame locations that belong to the engine, not the app's bundle. */
 const ENGINE: ReadonlySet<string> = new Set(["native", "[native code]", "InternalBytecode.js"]);
 
-/** "at fn (location:line:col)", the location maybe after "address at ". */
-const FRAME_CALL = /^(\s*at .*?\()(?:address at )?(.+?)(:\d+(?::\d+)?\))$/;
-/** "at location:line:col". */
-const FRAME_BARE = /^(\s*at )(?:address at )?([^\s()]+?)(:\d+(?::\d+)?)$/;
+const isDigits = (t: string): boolean => t !== "" && [...t].every((c) => c >= "0" && c <= "9");
+
+/**
+ * Splits "location:line:col" or "location:line" into the location and ":line:col", or undefined.
+ * It scans from the end without a regular expression, so a long line costs linear time.
+ */
+function splitPosition(s: string): [string, string] | undefined {
+  const last = s.lastIndexOf(":");
+  if (last <= 0 || !isDigits(s.slice(last + 1))) return undefined;
+  const before = s.lastIndexOf(":", last - 1);
+  const cut = before > 0 && isDigits(s.slice(before + 1, last)) ? before : last;
+  return [s.slice(0, cut), s.slice(cut)];
+}
+
+/** The parts of a frame line: what comes before the location, the location, and what comes after it. */
+function frameParts(line: string): [string, string, string] | undefined {
+  const body = line.trimStart();
+  if (!body.startsWith("at ")) return undefined;
+  const indent = line.slice(0, line.length - body.length);
+  let head: string;
+  let inner: string;
+  let tail: string;
+  if (body.endsWith(")")) {
+    const open = body.lastIndexOf("(");
+    if (open < 0) return undefined;
+    head = body.slice(0, open + 1);
+    inner = body.slice(open + 1, -1);
+    tail = ")";
+  } else {
+    head = "at ";
+    inner = body.slice(3);
+    tail = "";
+    if (inner.includes(" ")) return undefined;
+  }
+  if (inner.startsWith("address at ")) inner = inner.slice("address at ".length);
+  const split = splitPosition(inner);
+  if (split === undefined) return undefined;
+  return [`${indent}${head}`, split[0], `${split[1]}${tail}`];
+}
 
 /** The name the app's bundle has in stack frames on platform os, and the name its source map is uploaded under. */
 export function bundleName(os: string): string {
@@ -24,9 +59,9 @@ export function hermesStack(stack: string, os: string): string {
   return stack
     .split("\n")
     .map((line) => {
-      const m = FRAME_CALL.exec(line) ?? FRAME_BARE.exec(line);
-      if (m === null || ENGINE.has(m[2] ?? "")) return line;
-      return `${m[1] ?? ""}${app}${m[3] ?? ""}`;
+      const parts = frameParts(line);
+      if (parts === undefined || ENGINE.has(parts[1])) return line;
+      return `${parts[0]}${app}${parts[2]}`;
     })
     .join("\n");
 }

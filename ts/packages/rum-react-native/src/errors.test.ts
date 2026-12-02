@@ -398,3 +398,12 @@ test("hermesStack names the app's bundle per platform and keeps engine frames", 
   );
   assert.equal(hermesStack("Error: only a message", "ios"), "Error: only a message");
 });
+
+test("hermesStack takes linear time on a hostile line and leaves lines that are not frames alone", () => {
+  const hostile = `at (${"(a".repeat(50_000)}`;
+  const started = performance.now();
+  assert.equal(hermesStack(hostile, "ios"), hostile);
+  assert.ok(performance.now() - started < 500);
+  assert.equal(hermesStack("    at f (no position)", "ios"), "    at f (no position)");
+  assert.equal(hermesStack("    at f (x.js:12)", "android"), "    at f (app:///index.android.bundle:12)");
+});
