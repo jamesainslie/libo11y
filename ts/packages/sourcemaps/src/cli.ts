@@ -1,34 +1,42 @@
 #!/usr/bin/env node
 /// <reference types="node" />
 /**
- * The libo11y-sourcemaps command. `libo11y-sourcemaps upload ... DIR` uploads the source maps of a
- * build to the libo11y RUM gateway, for use in a build or deploy job.
+ * The libo11y-sourcemaps command, for a build or deploy job. `libo11y-sourcemaps upload ... DIR`
+ * uploads the source maps of a build to the libo11y RUM gateway. `libo11y-sourcemaps dsyms ...
+ * PATH...` uploads the iOS debug symbols (dSYMs) of a native build: .dSYM bundles, directories of
+ * them, zip archives of them, or DWARF files.
  *
  * The upload token is read only from an environment variable, never from a flag, so it never
  * appears in a process list.
  *
- * Exit status: 0 when every map uploaded, 1 when an upload failed or the directory holds no maps,
+ * Exit status: 0 when every file uploaded, 1 when an upload failed or nothing was found to upload,
  * 2 on a usage error.
  */
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { DsymUploadError, type DsymUploadOptions, type UploadedDsym, uploadDsyms } from "./dsyms.ts";
 import { checkToken, UploadError, type UploadOptions, uploadSourceMaps } from "./upload.ts";
 import { VERSION } from "./version.ts";
 
 const USAGE = `usage: libo11y-sourcemaps upload --endpoint URL --service NAME --release VERSION --url-prefix PREFIX
                           [--update-id ID] [--token-env VAR] [--concurrency N] [--delete] DIR
+       libo11y-sourcemaps dsyms --endpoint URL --service NAME [--token-env VAR] [--concurrency N] PATH...
 
-Uploads every source map under DIR to the RUM gateway at URL, for the app NAME at release VERSION.
+upload: uploads every source map under DIR to the RUM gateway at URL, for the app NAME at release
+VERSION.
+dsyms: uploads the iOS debug symbols under each PATH (a .dSYM bundle, a directory holding bundles,
+a zip archive of bundles such as EAS Build's ios/build/<app>.app.dSYM.zip, or a DWARF file) for the
+app NAME. The gateway keys them by binary UUID, so they serve every release of that build.
 
   --endpoint URL       the gateway's base URL, under which it serves /_o11y/v1/
   --service NAME       the app's service.name
-  --release VERSION    the release's service.version
-  --url-prefix PREFIX  the URL path DIR is served at, such as /assets/, or ~/ for the site root
-  --update-id ID       the over-the-air update the maps belong to (o11y.rum.app.update_id)
+  --release VERSION    the release's service.version (upload)
+  --url-prefix PREFIX  the URL path DIR is served at, such as /assets/, or ~/ for the site root (upload)
+  --update-id ID       the over-the-air update the maps belong to (o11y.rum.app.update_id) (upload)
   --token-env VAR      the environment variable holding the upload token (default O11Y_SOURCEMAPS_TOKEN)
-  --concurrency N      uploads in flight at once (default 4)
-  --delete             remove each uploaded map and its sourceMappingURL comment from DIR
+  --concurrency N      uploads in flight at once (default 4 for upload, 2 for dsyms)
+  --delete             remove each uploaded map and its sourceMappingURL comment from DIR (upload)
   --help               print this help
   --version            print the version`;
 
@@ -45,6 +53,7 @@ export async function run(
   out: (line: string) => void,
   err: (line: string) => void,
   upload: (options: UploadOptions) => Promise<readonly { url: string; key: string }[]> = uploadSourceMaps,
+  dsyms: (options: DsymUploadOptions) => Promise<readonly UploadedDsym[]> = uploadDsyms,
 ): Promise<number> {
   let parsed: ReturnType<typeof parse>;
   try {
@@ -63,19 +72,24 @@ export async function run(
     out(VERSION);
     return 0;
   }
-  if (positionals[0] !== "upload" || positionals.length !== 2) {
+  const command = positionals[0];
+  const isUpload = command === "upload" && positionals.length === 2;
+  const isDsyms = command === "dsyms" && positionals.length >= 2;
+  if (!isUpload && !isDsyms) {
     err(USAGE);
     return 2;
   }
-  const directory = positionals[1] ?? "";
-  for (const flag of ["endpoint", "service", "release", "url-prefix"] as const) {
+  const required = isUpload
+    ? (["endpoint", "service", "release", "url-prefix"] as const)
+    : (["endpoint", "service"] as const);
+  for (const flag of required) {
     if (values[flag] === undefined || values[flag] === "") {
       err(`libo11y-sourcemaps: --${flag} is required`);
       err(USAGE);
       return 2;
     }
   }
-  const concurrency = values.concurrency === undefined ? 4 : Number(values.concurrency);
+  const concurrency = values.concurrency === undefined ? (isUpload ? 4 : 2) : Number(values.concurrency);
   if (!Number.isInteger(concurrency) || concurrency < 1) {
     err(`libo11y-sourcemaps: --concurrency must be a positive integer, got ${values.concurrency}`);
     return 2;
@@ -98,6 +112,21 @@ export async function run(
     err(`libo11y-sourcemaps: ${tokenEnv}: ${message(e)}`);
     return 2;
   }
+  if (isDsyms) {
+    return runDsyms(
+      {
+        endpoint: values.endpoint ?? "",
+        token,
+        service: values.service ?? "",
+        paths: positionals.slice(1),
+        concurrency,
+      },
+      out,
+      err,
+      dsyms,
+    );
+  }
+  const directory = positionals[1] ?? "";
   const options: UploadOptions = {
     endpoint: values.endpoint ?? "",
     token,
@@ -124,6 +153,34 @@ export async function run(
     return 1;
   }
   for (const u of uploaded) out(`uploaded ${u.url} -> ${u.key}`);
+  return 0;
+}
+
+async function runDsyms(
+  options: DsymUploadOptions,
+  out: (line: string) => void,
+  err: (line: string) => void,
+  dsyms: (options: DsymUploadOptions) => Promise<readonly UploadedDsym[]>,
+): Promise<number> {
+  const print = (u: UploadedDsym): void => {
+    for (const i of u.images) out(`uploaded ${u.file} -> ${i.uuid} ${i.arch}`);
+  };
+  let uploaded: readonly UploadedDsym[];
+  try {
+    uploaded = await dsyms({
+      ...options,
+      onSkip: (f) => err(`libo11y-sourcemaps: skipped ${f}: no Mach-O image with DWARF and a UUID`),
+    });
+  } catch (e) {
+    if (e instanceof DsymUploadError) for (const u of e.uploaded) print(u);
+    err(`libo11y-sourcemaps: ${message(e)}`);
+    return 1;
+  }
+  if (uploaded.length === 0) {
+    err(`libo11y-sourcemaps: no dSYM DWARF files found under ${options.paths.join(", ")}`);
+    return 1;
+  }
+  for (const u of uploaded) print(u);
   return 0;
 }
 

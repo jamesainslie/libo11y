@@ -14,6 +14,8 @@ export interface RecordedUpload {
   readonly authorization: string | undefined;
   readonly encoding: string | undefined;
   readonly body: string;
+  /** The body as received, gunzipped. */
+  readonly bytes: Buffer;
 }
 
 /** A running fake gateway. */
@@ -34,6 +36,8 @@ export async function startFakeGateway(
   status: (index: number, query: Readonly<Record<string, string>>) => number = () => 201,
   delayMillis = 0,
   retryAfter?: string,
+  /** The body of a 201. Default a source map upload's {"key": "k-<index>"}. */
+  created: (index: number, bytes: Buffer) => string = (index) => JSON.stringify({ key: `k-${index}` }),
 ): Promise<FakeGateway> {
   const uploads: RecordedUpload[] = [];
   let inFlight = 0;
@@ -56,6 +60,7 @@ export async function startFakeGateway(
         authorization: req.headers.authorization,
         encoding,
         body: (encoding === "gzip" ? gunzipSync(raw) : raw).toString("utf8"),
+        bytes: encoding === "gzip" ? gunzipSync(raw) : raw,
       });
       const code = status(index, query);
       setTimeout(() => {
@@ -63,7 +68,7 @@ export async function startFakeGateway(
         const headers: Record<string, string> = { "content-type": "application/json" };
         if (code !== 201 && retryAfter !== undefined) headers["retry-after"] = retryAfter;
         res.writeHead(code, headers);
-        res.end(code === 201 ? JSON.stringify({ key: `k-${index}` }) : "refused");
+        res.end(code === 201 ? created(index, uploads[index]?.bytes ?? Buffer.alloc(0)) : "refused");
       }, delayMillis);
     });
   });
