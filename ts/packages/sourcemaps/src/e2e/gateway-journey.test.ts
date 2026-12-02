@@ -19,7 +19,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type OtlpSink, startOtlpSink } from "@libo11y/test";
 import { hermesStack } from "../../../rum-react-native/src/hermes-stack.ts";
-import { nativeStack } from "../../../rum-react-native/src/native-reports.ts";
+import { nativeStack } from "../../../rum-react-native/src/native-stack.ts";
 import { uploadDsyms } from "../dsyms.ts";
 import { uploadSourceMaps } from "../upload.ts";
 
