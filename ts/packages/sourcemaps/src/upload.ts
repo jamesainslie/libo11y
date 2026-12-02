@@ -235,7 +235,7 @@ async function uploadOne(
 /** One gzipped upload to the gateway. */
 export interface PostUpload {
   readonly url: URL;
-  readonly body: Buffer;
+  readonly body: Buffer<ArrayBuffer>;
   readonly contentType: string;
   readonly token: string;
   /** What the upload is, for error messages: a script URL or a file path. */
