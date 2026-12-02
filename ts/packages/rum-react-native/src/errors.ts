@@ -32,6 +32,11 @@
  * phone. Engine frames (native, InternalBytecode.js) are kept. Development stacks point at Metro
  * and are kept as they are.
  *
+ * Native crashes and hangs (iOS). With the libo11y native module (env.native), MetricKit's crash and
+ * hang reports become o11y.rum.error records with source crash or hang, attributed to the session
+ * and screen they happened in (native-reports.ts). Without the module, as on Android or on an app
+ * binary built before it, the collector records JavaScript errors only.
+ *
  * Every error goes through recordError, so it counts in the screen's summary, retains an unsampled
  * session, and carries the breadcrumbs. An error raised while one is being recorded is not recorded
  * again. Stop restores the previous global handler while RUM's is still the installed one; a
@@ -42,6 +47,7 @@ import type { RUMErrorSource } from "@libo11y/spec";
 import { diag } from "@opentelemetry/api";
 import type { ErrorsEnv, GlobalErrorHandler } from "./contracts/env.ts";
 import { hermesStack } from "./hermes-stack.ts";
+import { startNativeReports } from "./native-reports.ts";
 
 /** How long a fatal error in a release build waits for the flush before it reaches the previous handler. */
 export const FATAL_FLUSH_MILLIS = 2000;
@@ -50,6 +56,8 @@ export const FATAL_FLUSH_MILLIS = 2000;
 export interface ErrorsWithOptions {
   /** Default FATAL_FLUSH_MILLIS. */
   readonly fatalFlushMillis?: number;
+  /** When native reports are read after the start. Default POLL_MILLIS of native-reports.ts. */
+  readonly nativePollMillis?: readonly number[];
 }
 
 /** The error.type values of a request the app aborted, which is not a failure. */
@@ -202,8 +210,19 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
         }
       });
 
+      const stopNative =
+        env.native === undefined
+          ? undefined
+          : startNativeReports(rt, {
+              native: env.native,
+              setTimeout: env.setTimeout,
+              clearTimeout: env.clearTimeout,
+              ...(o.nativePollMillis === undefined ? {} : { pollMillis: o.nativePollMillis }),
+            });
+
       return () => {
         stopped = true;
+        stopNative?.();
         if (utils !== undefined && previous !== undefined && utils.getGlobalHandler() === handler) {
           utils.setGlobalHandler(previous);
         }

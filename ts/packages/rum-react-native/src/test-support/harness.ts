@@ -61,6 +61,8 @@ export interface HarnessOptions {
   /** The fake performance.now() at setup. Default 100. */
   readonly clockStart?: number;
   readonly startupTiming?: StartupTimingLike;
+  /** The native module's process start, epoch milliseconds. */
+  readonly processStart?: number;
   /** Default 40. */
   readonly loadedAt?: number;
   /** Run the screens collector on the harness's frames and timers, before options.rum.collectors. */
@@ -129,6 +131,7 @@ export async function harness(
   const fakeGlobal: { fetch?: typeof fetch } = { fetch: fakeFetch };
   const env: RumReactNativeEnv = {
     ...(o.startupTiming === undefined ? {} : { startupTiming: o.startupTiming }),
+    ...(o.processStart === undefined ? {} : { processStart: o.processStart }),
     loadedAt: o.loadedAt ?? 40,
     visible: () => lifecycle.visible(),
     requestAnimationFrame: (cb) => frames.push(cb),

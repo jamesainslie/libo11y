@@ -1,8 +1,9 @@
 /**
  * The app_load span on React Native: once per process, the app's start until its
- * first screen rendered. It starts at performance.rnStartupTiming.startTime when that is a finite
- * time before setup (React Native's measure of the native process start), else when
- * `@libo11y/rum-react-native` was first evaluated. The setup reports every rum.startView and
+ * first screen rendered. It starts at the process start the libo11y native module reads from the
+ * kernel (sysctl kinfo_proc) when the app binary has the module, else at
+ * performance.rnStartupTiming.startTime when that is a finite time before setup (React Native's
+ * measure of the native process start), else when `@libo11y/rum-react-native` was first evaluated. The setup reports every rum.startView and
  * rum.viewRendered here, consent or not, so the first screen's render is known even when consent
  * comes later or after other screens. app_load is recorded when the first grant of the process
  * begins the load view, with its session.id and view ID, and is the load view span's parent
@@ -41,18 +42,29 @@ export interface AppStartOptions {
   readonly env: RumReactNativeEnv;
   /** performance.now(). */
   readonly now: () => number;
+  /** The epoch milliseconds performance.now() counts from, to place env.processStart. Default 0. */
+  readonly timeOrigin?: number;
   /** Default APP_LOAD_CAP_MILLIS. */
   readonly capMillis?: number;
 }
 
-/** The app start, in performance.now() time: React Native's process start when it is usable. */
-function startOf(env: RumReactNativeEnv, now: number): number {
+/** A start in performance.now() time that is usable: finite, not negative, and before now. */
+const usable = (s: unknown, now: number): s is number =>
+  typeof s === "number" && Number.isFinite(s) && s >= 0 && s < now;
+
+/**
+ * The app start, in performance.now() time: the process start the native module read from the
+ * kernel, else React Native's measure of it, else when this package loaded.
+ */
+function startOf(env: RumReactNativeEnv, now: number, timeOrigin: number): number {
+  const native = env.processStart === undefined ? undefined : env.processStart - timeOrigin;
+  if (usable(native, now)) return native;
   const s = env.startupTiming?.startTime;
-  return typeof s === "number" && Number.isFinite(s) && s >= 0 && s < now ? s : env.loadedAt;
+  return usable(s, now) ? s : env.loadedAt;
 }
 
 export function createAppStart(o: AppStartOptions): AppStart {
-  const start = startOf(o.env, o.now());
+  const start = startOf(o.env, o.now(), o.timeOrigin ?? 0);
   const capAt = start + (o.capMillis ?? APP_LOAD_CAP_MILLIS);
   let recorded = false;
   /** The first screen was left before it rendered. */

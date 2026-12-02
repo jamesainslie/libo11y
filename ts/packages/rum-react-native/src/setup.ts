@@ -52,7 +52,7 @@ export async function setupRumReactNativeWith(
   const { rum: rumOptions = {}, ...platformOptions } = options;
   const { initialViewName = "app", ...core } = rumOptions;
   const storage = platformOptions.storage ?? memoryStorage();
-  const appStart = createAppStart({ env: deps.env, now: deps.perfNow });
+  const appStart = createAppStart({ env: deps.env, now: deps.perfNow, timeOrigin: deps.timeOrigin });
   /** Activity listeners RUM's core registered: a new screen is the user moving through the app. */
   const activity = new Set<() => void>();
   const t = await setupRumCore(

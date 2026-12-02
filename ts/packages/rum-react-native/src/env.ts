@@ -4,7 +4,7 @@
  * react-native, so node tests never load it (boundary.test.ts enforces that).
  */
 import { defaultReactNativeDeps, defaultReactNativeEnv } from "@libo11y/react-native/env";
-import { type AppLifecycle, appStateLifecycle } from "@libo11y/react-native/internal";
+import { type AppLifecycle, appStateLifecycle, libo11yNative } from "@libo11y/react-native/internal";
 import type { SettleTimers } from "@libo11y/rum/core";
 import type {
   ErrorsEnv,
@@ -26,8 +26,10 @@ export function defaultRumEnv(
   lifecycle: AppLifecycle = appStateLifecycle(defaultReactNativeEnv().appState),
 ): RumReactNativeEnv {
   const startup = perf?.rnStartupTiming;
+  const processStart = libo11yNative()?.processStart();
   return {
     ...(startup === undefined ? {} : { startupTiming: startup }),
+    ...(processStart === undefined ? {} : { processStart }),
     loadedAt: LOADED_AT,
     visible: () => lifecycle.visible(),
     requestAnimationFrame: (cb) => requestAnimationFrame(cb),
@@ -42,11 +44,16 @@ export const runtimeTimers: SettleTimers = {
   clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
 };
 
-/** React Native's ErrorUtils and Hermes' HermesInternal globals, the platform and __DEV__, for errors(). */
+/**
+ * React Native's ErrorUtils and Hermes' HermesInternal globals, the platform and __DEV__, and the
+ * libo11y native module when the app binary has it, for errors().
+ */
 export function defaultErrorsEnv(): ErrorsEnv {
   const g = globalThis as { ErrorUtils?: ErrorUtilsLike; HermesInternal?: HermesInternalLike };
   const rn = defaultReactNativeEnv();
+  const native = libo11yNative();
   return {
+    ...(native === undefined ? {} : { native }),
     ...(g.ErrorUtils == null ? {} : { errorUtils: g.ErrorUtils }),
     ...(g.HermesInternal == null ? {} : { hermes: g.HermesInternal }),
     os: rn.os,

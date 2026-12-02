@@ -25,6 +25,15 @@ export type {
 } from "./contracts/env.ts";
 export { type ErrorsWithOptions, errorsWith, FATAL_FLUSH_MILLIS } from "./errors.ts";
 export { bundleName, hermesStack } from "./hermes-stack.ts";
+export {
+  attributeReport,
+  type DescribedDiagnostic,
+  describeDiagnostic,
+  type NativeReportsDeps,
+  nativeStack,
+  POLL_MILLIS,
+  startNativeReports,
+} from "./native-reports.ts";
 export type {
   ReactNativeRumTelemetry,
   RumReactNativeOptions,
