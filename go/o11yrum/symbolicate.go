@@ -181,12 +181,15 @@ func (s *symbolicator) newBudget() *loadBudget {
 // here is an actual store read, including repeated reads of a map too large
 // to stay in the cache.
 func (b *loadBudget) allow() bool {
-	if b.loads >= maxLoadsPerBatch || !time.Now().Before(b.deadline) {
+	if b.loads >= maxLoadsPerBatch || b.expired() {
 		return false
 	}
 	b.loads++
 	return true
 }
+
+// expired reports whether the batch's deadline has passed.
+func (b *loadBudget) expired() bool { return !time.Now().Before(b.deadline) }
 
 // invalidate forgets what the cache holds for key, so a new upload is
 // read on the next lookup.
@@ -501,13 +504,17 @@ type mapCache struct {
 	// nanoseconds, so a failing store logs once a minute.
 	lastLogged atomic.Int64
 
-	mu        sync.Mutex
-	lru       *list.List // of *cacheEntry, most recent first
-	entries   map[string]*list.Element
-	bytes     int64
-	missing   map[string]negativeEntry
-	negLRU    *list.List // of string keys, oldest last
-	loads     singleflight.Group
+	mu      sync.Mutex
+	lru     *list.List // of *cacheEntry, most recent first
+	entries map[string]*list.Element
+	bytes   int64
+	missing map[string]negativeEntry
+	negLRU  *list.List // of string keys, oldest last
+	loads   singleflight.Group
+	// indexSlot holds a token while a symbol index is read and decoded:
+	// one at a time across the gateway, so the index outside the cache's
+	// byte budget is at most the one being loaded.
+	indexSlot chan struct{}
 	inFlight  map[string]*flightState
 	onRelease func(key string) // test hook called after an active flight entry is removed
 }
@@ -545,6 +552,9 @@ type negativeEntry struct {
 var (
 	errBrokenMap   = errors.New("o11yrum: source map unreadable or invalid")
 	errBrokenIndex = errors.New("o11yrum: symbol index unreadable or invalid")
+	// errIndexBusy is returned, and not remembered, when another symbol
+	// index is being loaded.
+	errIndexBusy = errors.New("o11yrum: another symbol index is loading")
 )
 
 // isIndexKey reports whether key names a dSYM symbol index rather than a
@@ -558,19 +568,20 @@ const storeErrorLogInterval = time.Minute
 // it uncapped.
 func newMapCache(store ObjectStore, cfg SymbolicationConfig, maxBytes int64, now func() time.Time) *mapCache {
 	return &mapCache{
-		store:    store,
-		now:      now,
-		ttl:      cfg.NegativeTTL,
-		posTTL:   cfg.CacheTTL,
-		maxN:     cfg.CacheMaps,
-		maxB:     cfg.CacheBytes,
-		maxNeg:   maxNegativeEntries(cfg.CacheMaps),
-		maxBytes: maxBytes,
-		lru:      list.New(),
-		entries:  map[string]*list.Element{},
-		missing:  map[string]negativeEntry{},
-		negLRU:   list.New(),
-		inFlight: map[string]*flightState{},
+		store:     store,
+		now:       now,
+		ttl:       cfg.NegativeTTL,
+		posTTL:    cfg.CacheTTL,
+		maxN:      cfg.CacheMaps,
+		maxB:      cfg.CacheBytes,
+		maxNeg:    maxNegativeEntries(cfg.CacheMaps),
+		maxBytes:  maxBytes,
+		lru:       list.New(),
+		entries:   map[string]*list.Element{},
+		missing:   map[string]negativeEntry{},
+		negLRU:    list.New(),
+		inFlight:  map[string]*flightState{},
+		indexSlot: make(chan struct{}, 1),
 	}
 }
 
@@ -707,6 +718,14 @@ func (c *mapCache) load(ctx context.Context, key string, fs *flightState, gen ui
 	what, limit := "source map", c.maxBytes
 	if isIndexKey(key) {
 		what, limit = "symbol index", c.maxIndexBytes
+		// Public ingest names the UUIDs, so loads of different indexes
+		// run one at a time; another is refused, not queued.
+		select {
+		case c.indexSlot <- struct{}{}:
+			defer func() { <-c.indexSlot }()
+		default:
+			return nil, errIndexBusy
+		}
 	}
 	raw, err := c.store.Get(readCtx, key)
 	switch {

@@ -282,3 +282,34 @@ func TestUnnamedInlinedFunction(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
+
+// TestLookupBoundsItsWork checks one Lookup reads at most about
+// maxLookupSteps functions and spans, however the index is laid out:
+// many roots behind one that reaches far, or many inlined functions in
+// one, give up rather than read them all.
+func TestLookupBoundsItsWork(t *testing.T) {
+	const n = maxLookupSteps + 10
+	wide := &Index{strs: []string{"f"}}
+	wide.funcs = append(wide.funcs, function{span0: 0, span1: 1, end: 1})
+	wide.spans = append(wide.spans, span{0, 1 << 30})
+	for i := range n {
+		wide.funcs = append(wide.funcs, function{span0: uint32(len(wide.spans)), span1: uint32(len(wide.spans) + 1), end: uint32(len(wide.funcs) + 1)})
+		wide.spans = append(wide.spans, span{uint64(i + 1), uint64(i + 2)})
+	}
+	wide.index()
+	if got := wide.Lookup(n + 100); got != nil {
+		t.Fatalf("many roots: %v", got)
+	}
+	deep := &Index{strs: []string{"f"}}
+	deep.funcs = append(deep.funcs, function{span0: 0, span1: 1, end: n + 2})
+	deep.spans = append(deep.spans, span{0, 100})
+	for i := range n + 1 {
+		deep.funcs = append(deep.funcs, function{span0: uint32(i + 1), span1: uint32(i + 2), end: uint32(i + 2)})
+		deep.spans = append(deep.spans, span{0, 1})
+	}
+	deep.spans[len(deep.spans)-1] = span{50, 51}
+	deep.index()
+	if got := deep.Lookup(50); len(got) != 1 {
+		t.Fatalf("many inlined functions: %d frames", len(got))
+	}
+}

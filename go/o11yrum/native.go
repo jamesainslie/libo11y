@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -147,7 +148,7 @@ type nativeOut struct {
 type indexLoad struct {
 	ix      *dsym.Index
 	err     error
-	skipped bool // over the batch's load budget
+	skipped bool // over the batch's load budget, or another index loading
 }
 
 // resolveNative symbolicates a native exception.stacktrace through the
@@ -172,14 +173,23 @@ func (s *symbolicator) resolveNative(ctx context.Context, namespace string, attr
 // symbolicateNative resolves each frame of stack and returns the output
 // lines, renumbered from 0, and whether any frame resolved. A resolved
 // frame becomes one line per function of its inline chain, innermost
-// first, all with the frame's address. Frames past maxFrames are dropped.
+// first, all with the frame's address. Frames past maxFrames are dropped,
+// and so are the lines and frames after the output passes maxValueLen,
+// which truncation would cut anyway.
 func (s *symbolicator) symbolicateNative(ctx context.Context, namespace, stack string, images []binaryImage, tally frameTally, budget *loadBudget) ([]nativeOut, bool) {
 	var out []nativeOut
-	anyResolved, frames, n := false, 0, 0
+	anyResolved, frames, n, size := false, 0, 0, 0
+	full := func(o nativeOut) bool {
+		out = append(out, o)
+		size += len(o.text) + 1
+		return s.maxValueLen > 0 && size > s.maxValueLen
+	}
 	for line := range strings.SplitSeq(stack, "\n") {
 		f := parseNativeFrame(line)
 		if !f.ok {
-			out = append(out, nativeOut{text: line})
+			if full(nativeOut{text: line}) {
+				break
+			}
 			continue
 		}
 		if frames == s.maxFrames {
@@ -189,11 +199,14 @@ func (s *symbolicator) symbolicateNative(ctx context.Context, namespace, stack s
 		frames++
 		tally[result]++
 		if len(chain) == 0 {
-			out = append(out, nativeOut{text: strconv.Itoa(n) + f.rest, frame: true, binary: f.binary, offset: f.offset})
 			n++
+			if full(nativeOut{text: strconv.Itoa(n-1) + f.rest, frame: true, binary: f.binary, offset: f.offset}) {
+				break
+			}
 			continue
 		}
 		anyResolved = true
+		stop := false
 		for _, fn := range chain {
 			name := fn.Function
 			if name == "" {
@@ -206,8 +219,13 @@ func (s *symbolicator) symbolicateNative(ctx context.Context, namespace, stack s
 			case fn.File != "":
 				text += " (" + fn.File + ")"
 			}
-			out = append(out, nativeOut{text: text, frame: true, resolved: true, binary: f.binary, function: name, offset: f.offset})
 			n++
+			if stop = full(nativeOut{text: text, frame: true, resolved: true, binary: f.binary, function: name, offset: f.offset}); stop {
+				break
+			}
+		}
+		if stop {
+			break
 		}
 	}
 	return out, anyResolved
@@ -217,10 +235,12 @@ func (s *symbolicator) symbolicateNative(ctx context.Context, namespace, stack s
 // its inline chain with the frame result to count. Every frame but the
 // first holds a return address, the instruction after a call, so it is
 // looked up one byte earlier, inside the call, which keeps a call that
-// ends a function or a line from resolving to what follows it.
+// ends a function or a line from resolving to what follows it. A frame
+// past the batch's deadline is skipped, even with its index cached:
+// public ingest picks the frames, and each costs a lookup.
 func (s *symbolicator) lookupNative(ctx context.Context, namespace string, images []binaryImage, f nativeFrame, pos int, budget *loadBudget) ([]dsym.Frame, string) {
 	im, ok := imageOf(images, f)
-	if !ok || !validSegment(namespace) {
+	if !ok || !validSegment(namespace) || budget.expired() {
 		return nil, frameSkipped
 	}
 	r := s.index(ctx, dsymKey(namespace, dsym.UUIDKey(im.uuid), dsymIndexObject), budget)
@@ -244,29 +264,34 @@ func (s *symbolicator) lookupNative(ctx context.Context, namespace string, image
 }
 
 // index returns the symbol index under key. A batch reads each key from
-// the store at most once, even when the index is too large to stay in
-// the cache, and only within its load budget.
+// the store at most once, and only within its load budget. It keeps no
+// index of its own: an index is used from the shared cache, so the
+// cache's byte budget bounds what indexes hold, and a frame whose index
+// the cache has dropped since the batch loaded it is skipped.
 func (s *symbolicator) index(ctx context.Context, key string, budget *loadBudget) indexLoad {
+	if v, err, cached := s.cache.lookupObject(key); cached {
+		ix, _ := v.(*dsym.Index)
+		return indexLoad{ix: ix, err: err}
+	}
 	if r, ok := budget.indexes[key]; ok {
 		return r
 	}
 	var r indexLoad
-	v, err, cached := s.cache.lookupObject(key)
 	switch {
-	case cached:
-		r.ix, _ = v.(*dsym.Index)
-		r.err = err
 	case ctx.Err() != nil:
 		r.err = ctx.Err()
 	case !budget.allow():
 		r.skipped = true
 	default:
 		r.ix, r.err = s.cache.getIndex(ctx, key)
+		if errors.Is(r.err, errIndexBusy) {
+			r = indexLoad{skipped: true}
+		}
 	}
 	if budget.indexes == nil {
 		budget.indexes = map[string]indexLoad{}
 	}
-	budget.indexes[key] = r
+	budget.indexes[key] = indexLoad{err: r.err, skipped: r.skipped || r.ix != nil}
 	return r
 }
 

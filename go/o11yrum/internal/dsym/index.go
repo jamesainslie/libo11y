@@ -71,15 +71,24 @@ type rootSpan struct {
 	fn uint32
 }
 
+// maxLookupSteps bounds the root spans, functions and spans one Lookup
+// reads. A real index needs a few hundred at most; an index laid out to
+// cost more, such as one root reaching over thousands or one function
+// with thousands of inlined functions at one level, gives up instead,
+// with the chain found so far. Offsets come from public ingest.
+const maxLookupSteps = 1 << 14
+
 // Lookup resolves offset, an address minus the binary's __TEXT address,
 // to the chain of functions at it, innermost first: the deepest inlined
 // function at the line table's location, then each enclosing function
 // at the call site of the one inlined into it, ending with the
 // subprogram. An address no subprogram covers resolves to the name the
 // symbol table gives it, with no file or line. Lookup returns nil when
-// nothing covers offset.
+// nothing covers offset. It reads at most about maxLookupSteps root
+// spans, functions and spans, which bounds the chain's depth too.
 func (ix *Index) Lookup(offset uint64) []Frame {
-	root, ok := ix.root(offset)
+	steps := maxLookupSteps
+	root, ok := ix.root(offset, &steps)
 	if !ok {
 		if name, ok := ix.symbol(offset); ok {
 			return []Frame{{Function: name}}
@@ -88,7 +97,7 @@ func (ix *Index) Lookup(offset uint64) []Frame {
 	}
 	chain := []uint32{root}
 	for cur := root; ; {
-		next, ok := ix.child(cur, offset)
+		next, ok := ix.child(cur, offset, &steps)
 		if !ok {
 			break
 		}
@@ -121,10 +130,13 @@ func (ix *Index) name(chain []uint32, k int, offset uint64) string {
 	return n
 }
 
-// root finds the subprogram covering offset.
-func (ix *Index) root(offset uint64) (uint32, bool) {
+// root finds the subprogram covering offset, within steps.
+func (ix *Index) root(offset uint64, steps *int) (uint32, bool) {
 	i := sort.Search(len(ix.roots), func(i int) bool { return ix.roots[i].low > offset }) - 1
 	for ; i >= 0 && ix.reach[i] > offset; i-- {
+		if *steps--; *steps < 0 {
+			return 0, false
+		}
 		if ix.roots[i].high > offset {
 			return ix.roots[i].fn, true
 		}
@@ -133,20 +145,28 @@ func (ix *Index) root(offset uint64) (uint32, bool) {
 }
 
 // child finds the function directly inlined into parent that covers
-// offset.
-func (ix *Index) child(parent uint32, offset uint64) (uint32, bool) {
+// offset, within steps.
+func (ix *Index) child(parent uint32, offset uint64, steps *int) (uint32, bool) {
 	end := ix.funcs[parent].end
 	for c := parent + 1; c < end; c = ix.funcs[c].end {
-		if ix.covers(c, offset) {
+		if *steps--; *steps < 0 {
+			return 0, false
+		}
+		if ix.covers(c, offset, steps) {
 			return c, true
 		}
 	}
 	return 0, false
 }
 
-func (ix *Index) covers(i uint32, offset uint64) bool {
+// covers reports whether function i covers offset, counting each span it
+// reads against steps.
+func (ix *Index) covers(i uint32, offset uint64, steps *int) bool {
 	f := ix.funcs[i]
 	for _, s := range ix.spans[f.span0:f.span1] {
+		if *steps--; *steps < 0 {
+			return false
+		}
 		if s.low <= offset && offset < s.high {
 			return true
 		}

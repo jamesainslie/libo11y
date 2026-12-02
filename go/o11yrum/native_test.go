@@ -2,6 +2,7 @@ package o11yrum
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -399,5 +400,115 @@ func TestSymbolicateNativeSpanEvent(t *testing.T) {
 	}
 	if _, ok := ev.Attributes().Get(keyErrorFingerprint); !ok {
 		t.Fatal("no fingerprint")
+	}
+}
+
+// TestSymbolicateNativeBatchHoldsNoIndex checks a batch keeps no decoded
+// index of its own: an index the shared cache evicts while the batch
+// runs is freed, so the cache's byte budget bounds what indexes hold.
+func TestSymbolicateNativeBatchHoldsNoIndex(t *testing.T) {
+	store := newMemStore()
+	putFixtureIndex(t, store, "shop-web", "crash-arm64.dwarf")
+	putFixtureIndex(t, store, "shop-web", "crash-x86_64.dwarf")
+	cfg := testSymCfg
+	cfg.CacheMaps = 1
+	s := newSymbolicator(store, cfg, symbolicatorDeps{})
+	stack := "0 crash 0x0000000100001500 0x100000000 + 5376\n" +
+		"1 crash 0x00000002000014f7 0x200000000 + 5367"
+	images := dsymArm64UUID + " 0x100000000 crash\n" + dsymX8664UUID + " 0x200000000 crash"
+	_, lr := nativeLogs(stack, images)
+	budget := s.newBudget()
+	s.resolve(context.Background(), release{namespace: "shop-web"}, lr.Attributes(), frameTally{}, budget)
+	if got := attrStr(t, lr, keyExcStacktrace); !strings.Contains(got, "0 crash 0x0000000100001500 scale") || !strings.Contains(got, "0x00000002000014f7 scale") {
+		t.Fatalf("both binaries should resolve:\n%s", got)
+	}
+	for key, r := range budget.indexes {
+		if r.ix != nil {
+			t.Fatalf("the batch holds the index of %s", key)
+		}
+	}
+}
+
+// TestSymbolicateNativeStopsAtTheBatchDeadline checks frames are not
+// looked up past the batch's deadline, even in an index the cache holds:
+// lookups cost work as store reads do.
+func TestSymbolicateNativeStopsAtTheBatchDeadline(t *testing.T) {
+	store := newMemStore()
+	putFixtureIndex(t, store, "shop-web", "crash-arm64.dwarf")
+	s := newTestSymbolicator(store, time.Now)
+	stack, images := nativeStack(0x100000000)
+	warm, _ := nativeLogs(stack, images)
+	s.logs(context.Background(), "shop-web", "shop-web", warm)
+	_, lr := nativeLogs(stack, images)
+	budget := s.newBudget()
+	budget.deadline = time.Now().Add(-time.Second)
+	tally := frameTally{}
+	s.resolve(context.Background(), release{namespace: "shop-web"}, lr.Attributes(), tally, budget)
+	if got := attrStr(t, lr, keyExcStacktrace); got != stack {
+		t.Fatalf("resolved past the deadline: %q", got)
+	}
+	if tally[frameHit] != 0 || tally[frameSkipped] != 3 {
+		t.Fatalf("tally %v", tally)
+	}
+}
+
+// TestSymbolicateNativeStopsAtTheValueCap checks frames are looked up
+// and formatted only until the output passes the value cap, which
+// truncation would cut the rest of anyway.
+func TestSymbolicateNativeStopsAtTheValueCap(t *testing.T) {
+	store := newMemStore()
+	putFixtureIndex(t, store, "shop-web", "crash-arm64.dwarf")
+	s := newSymbolicator(store, testSymCfg, symbolicatorDeps{maxValueLen: 100})
+	var b strings.Builder
+	for i := range testSymCfg.MaxFrames {
+		fmt.Fprintf(&b, "%d crash 0x0000000100001500 0x100000000 + 5376\n", i)
+	}
+	_, lr := nativeLogs(b.String(), dsymArm64UUID+" 0x100000000 crash")
+	tally := frameTally{}
+	s.resolve(context.Background(), release{namespace: "shop-web"}, lr.Attributes(), tally, s.newBudget())
+	if tally[frameHit] > 2 {
+		t.Fatalf("%d frames looked up for 100 bytes of output", tally[frameHit])
+	}
+	if got := attrStr(t, lr, keyExcStacktrace); len(got) > 100 || !strings.HasPrefix(got, "0 crash 0x0000000100001500 scale (crash.c:8)\n") {
+		t.Fatalf("%d bytes: %q", len(got), got)
+	}
+}
+
+// TestIndexLoadsRunOneAtATime checks only one symbol index is read and
+// decoded at a time across the gateway: a load of another index while
+// one runs is refused as busy, without a store read, and is not
+// remembered.
+func TestIndexLoadsRunOneAtATime(t *testing.T) {
+	store := &gatedFirstGetStore{memStore: newMemStore(), started: make(chan struct{}), release: make(chan struct{})}
+	first := putFixtureIndex(t, store.memStore, "shop-web", "crash-arm64.dwarf")
+	second := putFixtureIndex(t, store.memStore, "shop-web", "crash-x86_64.dwarf")
+	c := newMapCache(store, testSymCfg, 0, time.Now)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = c.getIndex(context.Background(), first)
+	}()
+	<-store.started
+	if _, err := c.getIndex(context.Background(), second); !errors.Is(err, errIndexBusy) {
+		t.Fatalf("err %v, want errIndexBusy", err)
+	}
+	if n := store.getCount(second); n != 0 {
+		t.Fatalf("%d store reads of a busy load", n)
+	}
+	close(store.release)
+	<-done
+	if ix, err := c.getIndex(context.Background(), second); err != nil || ix == nil {
+		t.Fatalf("after the first load: %v, %v", ix, err)
+	}
+	// A frame whose index is busy is skipped, not counted as an error.
+	s := &symbolicator{cache: c, maxFrames: 50}
+	c.indexSlot <- struct{}{}
+	defer func() { <-c.indexSlot }()
+	c.invalidate(second)
+	tally := frameTally{}
+	_, lr := nativeLogs("0 crash 0x00000001000014f6 0x100000000 + 5366", dsymX8664UUID+" 0x100000000 crash")
+	s.resolve(context.Background(), release{namespace: "shop-web"}, lr.Attributes(), tally, s.newBudget())
+	if tally[frameSkipped] != 1 {
+		t.Fatalf("tally %v", tally)
 	}
 }
