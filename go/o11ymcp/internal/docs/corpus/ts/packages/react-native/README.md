@@ -54,6 +54,33 @@ and `expo-updates`. They are optional peer dependencies: an app that
 imports `./expo` installs them, at Expo SDK 58 or later. The main entry
 imports none of them. Tested on Expo SDK 58 only.
 
+## Native module (iOS)
+
+The package ships an Expo module, `Libo11yNative`, written in Swift, for
+iOS only. Expo's autolinking adds it to an app that lists
+`@libo11y/react-native` in its own `dependencies`, at the next native
+build (`npx expo prebuild` or EAS Build, then `pod install`). It needs no
+config plugin. It needs iOS 15.1 or later.
+
+- It reads the process start time from the kernel (`sysctl`
+  `kinfo_proc`), so `@libo11y/rum-react-native`'s `app_load` starts when
+  the process did.
+- It subscribes to MetricKit and keeps each crash and hang report on disk
+  while RUM records under consent, at most 32 and none older than 7 days,
+  until `@libo11y/rum-react-native`'s `errors()` turns it into a record.
+- It keeps the last 64 session and screen entries JavaScript writes, with
+  the process ID and start time, so a report from an earlier launch maps
+  to the session and screen it happened in.
+
+Everything lives under the app's `Application Support/libo11y`. Revoking
+consent deletes the reports and the history.
+
+The JavaScript looks the module up without importing anything native.
+An app binary built before the module, an Android build, a bare React
+Native app without Expo modules, and tests have no module, and the
+packages then work exactly as before, JavaScript only. That is what an
+over-the-air update running on an older binary gets.
+
 ## Status
 
 A preview. The package first ships in `ts/v0.4.0`, is published on npm at

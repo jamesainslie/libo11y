@@ -75,8 +75,10 @@ Release milestones for the packages in the table above:
   interface as `@libo11y/rum`, allowing the React and Connect adapters to
   work without modification. It records JavaScript errors (the global
   handler, Hermes rejections, failed requests) and taps with rage and error
-  signals. Native crashes, hangs and the native app start come with its
-  native module.
+  signals. From `ts/v0.7.0`, on iOS, the native module in
+  `@libo11y/react-native` adds MetricKit's native crashes and hangs and the
+  process start for `app_load` (see [Native crashes and hangs](#native-crashes-and-hangs)).
+  Android native crashes and ANRs are not recorded yet.
 - `@libo11y/rum-expo-router`, the Expo Router adapter for
   `@libo11y/rum-react-native`, first shipped in `ts/v0.6.0` as a preview. It
   is new to npm, so it installs from its tarball on the GitHub Release until
@@ -465,6 +467,38 @@ segment, and the request spans started during the segment. `segment` is the
 segment's zero-based index within the session (`o11y.rum.replay.segment`),
 coordinated across tabs via shared `localStorage` and Web Locks (with an
 in-memory per-context fallback if a storage operation fails).
+
+### Native crashes and hangs
+
+On iOS, `@libo11y/react-native` ships an Expo module, `Libo11yNative`,
+which keeps the crash and hang reports MetricKit delivers on the next
+launch. `@libo11y/rum-react-native`'s `errors()` turns each into an
+`o11y.rum.error` record (spec 1.4.0):
+
+- the source is `crash` or `hang`;
+- `exception.type` is the Objective-C or Swift exception name, else the
+  Mach exception name, else the signal, and `AppHang` for a hang;
+- `exception.stacktrace` holds the stack, innermost frame first, one
+  frame per line as `<index> <binary> 0x<address> 0x<load address> + <offset>`;
+- `o11y.rum.error.binary_images` lists each binary in the stack as
+  `<UUID> <load address> <name>`;
+- `o11y.rum.error.signal` and `o11y.rum.error.hang_duration` carry the
+  signal and the hang's seconds.
+
+The record carries the session, view, update ID and time of the moment
+it happened, from a context history the JavaScript side writes through
+the module while it runs. The launch that delivers it also sends one more
+`o11y.rum.view.summary` of that view, with only the error count and the
+seq the view's next summary would have had, so the derived error metrics
+count it for every consented session. The record itself follows session
+sampling: a report of an earlier session that was not kept is dropped.
+
+The build uploads its dSYMs with `libo11y-sourcemaps dsyms` to
+`POST /_o11y/v1/dsyms?service=<service.name>`, with the app's source map
+upload token. The gateway keys each binary by its UUID, resolves the
+frames of binaries it has symbols for to function, file and line,
+inlined functions included, leaves the others as they were, and
+fingerprints the error from the resolved frames.
 
 ### Extensions
 

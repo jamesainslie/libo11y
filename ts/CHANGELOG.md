@@ -11,6 +11,47 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `@libo11y/react-native`: the libo11y native module, an Expo module for
+  iOS (`Libo11yNative`, Swift) that Expo's autolinking adds to an app
+  listing the package in its own dependencies. It reads the process start
+  time from the kernel, subscribes to MetricKit and keeps each crash and
+  hang report on disk while RUM records under consent, and keeps a short
+  history of the session and screen context with the process ID. Android
+  links nothing. The JavaScript finds the module through
+  `globalThis.expo.modules`, so an app binary built before it, Android and
+  tests run JS-only as before.
+- `@libo11y/rum-react-native`: with the native module, `errors()` records
+  MetricKit's crash and hang reports as `o11y.rum.error` with source
+  `crash` or `hang`, the spec 1.4.0 native stack and binary images, the
+  signal or hang duration, and the session, screen, update ID and time
+  they happened in. Each also counts in one more view summary of that
+  screen. A revoke deletes what the module holds.
+- `@libo11y/rum-react-native`: `app_load` starts at the kernel's process
+  start time when the app binary has the native module.
+- `@libo11y/sourcemaps`: `uploadDsyms` and `libo11y-sourcemaps dsyms`
+  upload the DWARF files of `.dSYM` bundles, directories of them, zip
+  archives of them (EAS Build's `ios/build/<app>.app.dSYM.zip`) or single
+  DWARF files to the gateway's `POST /_o11y/v1/dsyms`, with the app's
+  upload token. `findDsyms` and `machOImages` list them and their UUIDs.
+- `@libo11y/core`: `Telemetry.event` takes an optional time, for an event
+  of something that happened earlier.
+- `@libo11y/rum`: `RumRuntime.emit` takes an optional time, and the
+  summary accumulator gains `nextSeq` and `late`, for a view summary of a
+  view an earlier process showed.
+- `@libo11y/spec`: spec 1.4.0, with `o11y.rum.error.binary_images`,
+  `o11y.rum.error.signal` and `o11y.rum.error.hang_duration`.
+
+### Changed
+
+- `release.ts pack` keeps the files a package lists beyond `dist` in its
+  own `files` field, so the `@libo11y/react-native` tarball carries `ios/`
+  and `expo-module.config.json`.
+- The Android bundle budget for `@libo11y` code moves from 262144 to
+  278528 bytes, and the `@libo11y/rum-react-native errors()` size budget
+  from 1536 to 3584 bytes, for the native crash and hang code.
+
 ## [0.6.0] - 2026-12-02
 
 `0.5.0` was never published, so `0.6.0` is the first release after `0.4.0`

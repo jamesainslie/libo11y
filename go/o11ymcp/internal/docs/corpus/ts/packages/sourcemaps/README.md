@@ -1,8 +1,9 @@
 # @libo11y/sourcemaps
 
-Uploads JavaScript source maps to the libo11y RUM gateway (`o11yrum`). The
-gateway uses them to symbolicate the stack traces of browser and React
-Native errors before it exports them, and to give each error a stable
+Uploads JavaScript source maps and iOS debug symbols (dSYMs) to the
+libo11y RUM gateway (`o11yrum`). The gateway uses them to symbolicate the
+stack traces of browser and React Native errors and of native iOS crashes
+and hangs before it exports them, and to give each error a stable
 fingerprint. It runs on Bun 1.3.13 and Node 24.
 
 ```sh
@@ -87,6 +88,72 @@ refused before anything is sent, and no message ever includes the token.
 With `deleteAfterUpload`, a map is removed only once every script it
 describes has uploaded.
 
+## dSYMs
+
+A native iOS crash or hang that `@libo11y/rum-react-native` records
+carries each frame as a binary UUID and an offset. The gateway resolves
+those frames to function, file and line through the binary's dSYM, so
+upload the dSYMs of every build you release:
+
+```sh
+export O11Y_SOURCEMAPS_TOKEN=...   # the app's upload token
+libo11y-sourcemaps dsyms --endpoint https://app.example.com --service my-app ios/build
+```
+
+Each `PATH` may be a `.dSYM` bundle, a directory that holds bundles at any
+depth (such as an Xcode archive's `dSYMs` folder), a zip archive of
+bundles, or one DWARF file. The command uploads every file under a
+bundle's `Contents/Resources/DWARF`, gzipped, to `POST /_o11y/v1/dsyms`,
+and prints `uploaded <file> -> <UUID> <arch>` for each binary the gateway
+stored. A file that is not a Mach-O with DWARF and a UUID is skipped with
+a note. `--endpoint`, `--service`, `--token-env` and `--concurrency`
+(default 2) work as for `upload`. It exits 0 when every file uploaded, 1
+when an upload failed or nothing was found, and 2 on a usage error.
+
+The gateway keys each binary by its UUID, so one upload serves every
+release of that build, over-the-air updates included. A binary and its
+dSYM share the UUID, and every build makes new ones. Upload before the
+build reaches people: the gateway resolves a stack when it receives it.
+
+**EAS Build.** fastlane writes every dSYM of the archive to
+`ios/build/<app name>.app.dSYM.zip`. Upload it from the build's
+`eas-build-on-success` hook, with the token in an EAS secret environment
+variable named `O11Y_SOURCEMAPS_TOKEN`:
+
+```json
+{
+  "scripts": {
+    "eas-build-on-success": "[ \"$EAS_BUILD_PLATFORM\" != ios ] || libo11y-sourcemaps dsyms --endpoint https://app.example.com --service my-app ios/build"
+  }
+}
+```
+
+A local `eas build --local` runs the same hook. For an archive made in
+Xcode, pass the archive's `dSYMs` folder.
+
+**Hermes** is a prebuilt framework, so the archive holds no dSYM for it.
+Download the Hermes dSYM for your React Native version from the React
+Native release artifacts and upload it too, or Hermes frames stay as
+offsets.
+
+The library has the same function:
+
+```ts
+import { uploadDsyms } from "@libo11y/sourcemaps";
+
+const uploaded = await uploadDsyms({
+  endpoint: "https://app.example.com",
+  token: process.env.O11Y_SOURCEMAPS_TOKEN ?? "",
+  service: "my-app",
+  paths: ["ios/build"],
+});
+```
+
+`findDsyms(paths)` lists the DWARF files without uploading anything, and
+`machOImages(bytes)` reads the architecture, UUID and DWARF presence of
+each slice of a Mach-O file. A failed upload throws a `DsymUploadError`
+with the `status`, the `file` and the files that did upload.
+
 ## The gateway side
 
 An app accepts uploads when the gateway configuration names its token
@@ -101,4 +168,5 @@ apps:
     sourcemaps: { upload_token_file: /run/secrets/shop-web-sourcemaps }
 ```
 
-See the [o11yrum README](../../../go/o11yrum/README.md) for the gateway.
+The same token authorises dSYM uploads to `POST /_o11y/v1/dsyms`. See the
+[o11yrum README](../../../go/o11yrum/README.md) for the gateway.

@@ -98,9 +98,12 @@ effect of the root component. It ends the first screen's span and the
   screen's is a root linked to the action that caused it. Going to the
   background (AppState `background`, or `inactive` on iOS) emits the
   screen's `o11y.rum.view.summary` and flushes.
-- **App start.** One `app_load` span per process, from
-  `performance.rnStartupTiming.startTime` (or, without it, when this
-  package was loaded) to the first screen's render, at most 60 seconds.
+- **App start.** One `app_load` span per process, from the process start
+  to the first screen's render, at most 60 seconds. With the libo11y
+  native module (see [Native crashes and hangs](#native-crashes-and-hangs))
+  the start is the kernel's process start time. Without it, the start is
+  `performance.rnStartupTiming.startTime`, or when this package was
+  loaded.
   When consent is granted after the first screen rendered, even after
   other screens, the span is still recorded, with the times remembered
   from before the grant. An app that leaves its first screen before it
@@ -109,7 +112,9 @@ effect of the root component. It ends the first screen's span and the
   toward the screen's summary and leave breadcrumbs.
   `rum.onRequestStart` hooks run on each of them, which is how
   `connectRequestNaming` names Connect calls.
-- **Errors**, with `errors()`. See [Errors](#errors).
+- **Errors**, with `errors()`. See [Errors](#errors). On iOS with the
+  native module, also native crashes and hangs. See
+  [Native crashes and hangs](#native-crashes-and-hangs).
 - **Taps and frustration signals**, with `taps()` and `RumTouchBoundary`.
   See [Taps](#taps).
 
@@ -203,6 +208,72 @@ has no update ID: upload its composed map with `--release` and no
 
 Development stacks point at Metro and are sent as they are.
 
+## Native crashes and hangs
+
+On iOS, `@libo11y/react-native` ships an Expo module, `Libo11yNative`.
+With it in the app binary, `errors()` also records the crashes and hangs
+that MetricKit reports. MetricKit reports a crash or a hang on the app's
+next launch, not when it happens. It runs outside the app, so it cannot
+crash the app or slow it down.
+
+- A **crash** is `o11y.rum.error` with source `crash`. `exception.type` is
+  the Objective-C or Swift exception name when iOS reports one (iOS 17
+  and later), else the Mach exception (`EXC_BAD_ACCESS`), else the
+  signal. `o11y.rum.error.signal` is the signal, such as `SIGSEGV`.
+- A **hang** is source `hang`, type `AppHang`, with
+  `o11y.rum.error.hang_duration` in seconds.
+- `exception.stacktrace` holds the crashed thread's stack, or the main
+  thread's for a hang, one frame per line as
+  `<index> <binary> 0x<address> 0x<load address> + <offset>`.
+  `o11y.rum.error.binary_images` lists the UUID, load address and name of
+  each binary in it. The gateway resolves the frames of every binary
+  whose dSYM was uploaded with `libo11y-sourcemaps dsyms`, and leaves
+  system frameworks as they are.
+
+Each record keeps the session, screen, update ID and time of the moment
+it happened. While RUM runs, every change of session, screen or screen
+name, and every move to the background, writes them to a small history
+file through the module, which adds the process ID and start time. A
+report maps to the last entry its own process wrote. iOS 17 and later
+name that process. On earlier versions the report maps to the last entry
+of an earlier launch written before the report's time. A report that maps
+to no entry goes to the current session and screen. The error also
+counts in one more view summary of that screen, so the gateway's error
+metrics include it for every consented session. The record keeps the
+current launch's `service.version`, so a crash of an earlier app version
+reported after an update carries the new version.
+
+Consent applies as for JavaScript errors. The module keeps reports only
+while RUM records under consent, so a report is about a process that had
+consent. Revoking consent deletes the reports and the history it holds.
+A report of an earlier session that sampling left out is not sent, but it
+is still counted in the summary. The module reads its reports when
+`errors()` starts, and again 15 and 60 seconds later, because MetricKit
+delivers a moment after launch.
+
+### Adopting the module in an Expo app
+
+The module needs a new native build. Over-the-air updates keep working
+on a binary built without it: the JavaScript finds no module and runs as
+before.
+
+1. Add `@libo11y/react-native` to the app's own `dependencies`, at the
+   same version as `@libo11y/rum-react-native`, so Expo's autolinking
+   finds it. No config plugin and no `app.json` change is needed, because
+   MetricKit needs no entitlement and no `Info.plist` key.
+2. Build as usual. `npx expo prebuild` (or EAS Build) and `pod install`
+   add the `Libo11yNative` pod. It needs iOS 15.1 or later. Android
+   builds include nothing from it.
+3. Keep `errors()` in `rum.collectors`.
+4. Upload each build's dSYMs, so native frames resolve. See
+   [`@libo11y/sourcemaps`](../sourcemaps#dsyms). Hermes is a prebuilt
+   framework without a dSYM in the archive. Download its dSYM from the
+   React Native release and upload it too.
+
+The iOS simulator delivers no MetricKit reports. Check native crashes on
+a device: crash the app, open it again, and the crash arrives with the
+first batch.
+
 ## Taps
 
 `taps()` records the touches `RumTouchBoundary` passes it. A touch is a
@@ -284,5 +355,6 @@ A preview. The package first ships in `ts/v0.6.0`, is published on npm at
 [`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)),
 and its API can change in a minor release. Errors, taps and the Expo
 Router adapter [`@libo11y/rum-expo-router`](../rum-expo-router) ship with
-it. Native crashes, hangs and the native app start come with the native
-module.
+it. Native crashes and hangs on iOS and the native app start come with
+the native module in `@libo11y/react-native`, from `ts/v0.7.0`. Android
+native crashes are not recorded yet.
