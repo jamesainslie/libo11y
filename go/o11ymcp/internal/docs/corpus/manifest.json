@@ -445,8 +445,8 @@
       "path": "ts/packages/react-native/README.md",
       "title": "@libo11y/react-native",
       "category": "readme",
-      "sha256": "b2cb32c93b75ec3b176396151406d59d25e81be21e5ee123cb17d8fb6c6b4ae9",
-      "bytes": 5254
+      "sha256": "89fd85b35351bc9193533b2f19a5d925e37cde6070ecf6ddbc1c92b8ab20d1a6",
+      "bytes": 5332
     },
     {
       "path": "ts/packages/rum-connect/README.md",
