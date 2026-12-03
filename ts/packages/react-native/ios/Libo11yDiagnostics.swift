@@ -17,9 +17,11 @@ import MetricKit
 ///   where it was in its payload (the payload's time range, the report's kind and index), so a
 ///   report delivered twice is kept once and two reports alike are kept apart. At most 32, none
 ///   older than 7 days.
-/// - `context.json`: the last 64 context entries JavaScript wrote, each with this process's ID and
-///   start time added, so a report from an earlier launch maps to the session and screen it
-///   happened in.
+/// - `context.json`: the last 64 context entries JavaScript wrote, each with this process's ID,
+///   start time and first consented write added, so a report from an earlier launch maps to the
+///   session and screen it happened in, and its process's consent outlasts its first entry.
+/// - `cleanup-pending`: present while a cleanup has not deleted everything. The module then keeps
+///   and reads back nothing, and recording cannot be switched on until a retried cleanup succeeds.
 ///
 /// Every file operation runs on one serial queue, and none of them on the JavaScript thread.
 final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
@@ -40,6 +42,10 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   /// Set by setRecording(false): this process keeps nothing more, even when deleting the flag
   /// failed. A later setRecording(true) clears it.
   private var off = false
+  /// When this process first wrote context under consent, epoch milliseconds, stamped on every
+  /// entry it writes so the time outlasts that first entry in the rolling history. Cleared by
+  /// setRecording(false).
+  private var consentSince: Double?
   private let fm = FileManager.default
 
   private lazy var root: URL? = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -48,6 +54,9 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   private var historyFile: URL? { root?.appendingPathComponent("context.json", isDirectory: false) }
   private var recordingFile: URL? { root?.appendingPathComponent("recording", isDirectory: false) }
   private var tombstoneFile: URL? { root?.appendingPathComponent("acknowledged.json", isDirectory: false) }
+  /// Present from the start of a cleanup until it deleted everything. While it is, the module
+  /// keeps nothing, reads nothing back, and cannot be switched on before the cleanup succeeds.
+  private var cleanupFile: URL? { root?.appendingPathComponent("cleanup-pending", isDirectory: false) }
 
   /// Subscribes to MetricKit once per process and keeps the reports it delivered before this.
   func start() {
@@ -75,14 +84,14 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
 
   /// Runs on the module's async function queue, not the JavaScript thread, and returns once done,
   /// so JavaScript can wait for the deletion a revoke needs. Off throws when a file could not be
-  /// deleted; the module records nothing more in this process anyway, and the next off (a denied
-  /// start or a revoke) deletes again.
+  /// deleted; the module records nothing more in this process anyway, keeps the cleanup pending on
+  /// disk, and On throws until a cleanup it retries succeeds.
   func setRecording(_ on: Bool) throws {
     try queue.sync {
       guard let root = root, let flag = recordingFile else { return }
       if on {
-        // Recording that a failed delete left switched on is not this consent's.
-        if off { try? fm.removeItem(at: flag) }
+        // Recording that a failed delete left behind is not this consent's: finish deleting first.
+        if off || cleanupPending() { try cleanUp() }
         off = false
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         // Telemetry that waits on this device is not for a restored backup of it.
@@ -96,18 +105,40 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
         }
       } else {
         off = true
-        var failed: [String] = []
-        for url in [flag, reportsDir, historyFile, tombstoneFile].compactMap({ $0 })
-        where fm.fileExists(atPath: url.path) {
-          do {
-            try fm.removeItem(at: url)
-          } catch {
-            failed.append(url.lastPathComponent)
-          }
-        }
-        if !failed.isEmpty { throw CleanupFailed(files: failed) }
+        consentSince = nil
+        try cleanUp()
       }
     }
+  }
+
+  private func cleanupPending() -> Bool {
+    guard let marker = cleanupFile else { return false }
+    return fm.fileExists(atPath: marker.path)
+  }
+
+  /// Deletes the flag, the reports, the history and the tombstones, with the cleanup marked pending
+  /// on disk until all of them are gone. Throws naming what it could not delete. Runs on the queue.
+  private func cleanUp() throws {
+    guard let root = root, let marker = cleanupFile else { return }
+    try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+    if !cleanupPending() { fm.createFile(atPath: marker.path, contents: Data()) }
+    var failed: [String] = []
+    for url in [recordingFile, reportsDir, historyFile, tombstoneFile].compactMap({ $0 })
+    where fm.fileExists(atPath: url.path) {
+      do {
+        try fm.removeItem(at: url)
+      } catch {
+        failed.append(url.lastPathComponent)
+      }
+    }
+    if failed.isEmpty, cleanupPending() {
+      do {
+        try fm.removeItem(at: marker)
+      } catch {
+        failed.append(marker.lastPathComponent)
+      }
+    }
+    if !failed.isEmpty { throw CleanupFailed(files: failed) }
   }
 
   /// What setRecording(false) could not delete.
@@ -125,19 +156,22 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
       else { return false }
       entry["pid"] = Libo11yProcess.pid
       if let start = Libo11yProcess.startEpochMillis { entry["processStart"] = start }
+      let since = consentSince ?? (entry["at"] as? Double) ?? Date().timeIntervalSince1970 * 1000
+      entry["since"] = since
       var history = readHistory()
       history.append(entry)
       if history.count > Self.maxHistory { history.removeFirst(history.count - Self.maxHistory) }
       guard let out = try? JSONSerialization.data(withJSONObject: history),
         (try? out.write(to: file, options: .atomic)) != nil
       else { return false }
+      consentSince = since
       return true
     }
   }
 
   func contextHistory() -> String {
     queue.sync {
-      guard let file = historyFile, let data = try? Data(contentsOf: file) else { return "[]" }
+      guard !cleanupPending(), let file = historyFile, let data = try? Data(contentsOf: file) else { return "[]" }
       return String(data: data, encoding: .utf8) ?? "[]"
     }
   }
@@ -145,6 +179,7 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   /// The kept reports, oldest first, up to maxBatchBytes of them (always at least one).
   func pendingDiagnostics() -> String {
     queue.sync {
+      if cleanupPending() { return "[]" }
       var reports: [[String: Any]] = []
       var bytes = 0
       for url in reportFiles().sorted(by: { modified($0) < modified($1) }) {
@@ -188,13 +223,14 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   }
 
   private func isRecording() -> Bool {
-    guard !off, let flag = recordingFile else { return false }
+    guard !off, !cleanupPending(), let flag = recordingFile else { return false }
     return fm.fileExists(atPath: flag.path)
   }
 
   /// When recording was switched on, epoch milliseconds; nil when it is off.
   private func recordingSince() -> Double? {
-    guard !off, let flag = recordingFile, let data = fm.contents(atPath: flag.path) else { return nil }
+    guard !off, !cleanupPending(), let flag = recordingFile, let data = fm.contents(atPath: flag.path)
+    else { return nil }
     return Double(String(data: data, encoding: .utf8) ?? "") ?? 0
   }
 
@@ -218,13 +254,15 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   }
 
   /// The context entries of the processes that recorded under consent, by process ID: each
-  /// entry's process start and when it was written. An entry without a start counts as one from
-  /// any time.
+  /// entry's process start and the earliest its process is known to have had consent, when it was
+  /// written or the first consent stamped on it. An entry without a start counts as one from any
+  /// time.
   private func consentedProcesses() -> [Int: [(start: Double, at: Double)]] {
     var out: [Int: [(start: Double, at: Double)]] = [:]
     for entry in readHistory() {
       guard let pid = entry["pid"] as? Int, let at = entry["at"] as? Double else { continue }
-      out[pid, default: []].append((start: entry["processStart"] as? Double ?? 0, at: at))
+      let first = min(at, entry["since"] as? Double ?? at)
+      out[pid, default: []].append((start: entry["processStart"] as? Double ?? 0, at: first))
     }
     return out
   }

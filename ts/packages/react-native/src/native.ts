@@ -36,6 +36,11 @@ export interface NativeContextEntry {
   readonly pid?: number;
   /** The writing process's start, epoch milliseconds, which the module adds. */
   readonly processStart?: number;
+  /**
+   * When the writing process first wrote under consent, epoch milliseconds, which the module adds
+   * to every entry, so it outlasts the entry that set it.
+   */
+  readonly since?: number;
   /** Written as a fatal JavaScript error ends the process, so its native crash is not reported again. */
   readonly fatal?: boolean;
   /** Whether the session was kept (sampled or retained) when this was written. */
@@ -202,7 +207,7 @@ function contextEntry(v: unknown): NativeContextEntry | undefined {
     viewKind,
     seq,
     ...optional(v, ["version", "updateId"], isString),
-    ...optional(v, ["pid", "processStart"], isFiniteNumber),
+    ...optional(v, ["pid", "processStart", "since"], isFiniteNumber),
     ...(v.fatal === true ? { fatal: true } : {}),
     ...(typeof v.kept === "boolean" ? { kept: v.kept } : {}),
     ...(v.late === true ? { late: true } : {}),

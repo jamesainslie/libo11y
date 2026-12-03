@@ -158,6 +158,7 @@ export interface NativeContextEntry {
     readonly seq: number;
     // (undocumented)
     readonly sessionId: string;
+    readonly since?: number;
     readonly updateId?: string;
     readonly version?: string;
     // (undocumented)

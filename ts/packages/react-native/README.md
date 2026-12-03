@@ -85,13 +85,16 @@ modules.
   thread never waits on the disk.
 - It keeps the last 64 session and screen entries JavaScript writes, with
   the process ID and start time, so a report from an earlier launch maps
-  to the session and screen it happened in.
+  to the session and screen it happened in. Every entry also carries when
+  its process first wrote under consent, so that time outlasts the entry
+  that set it.
 
 Everything lives under the app's `Application Support/libo11y`, which is
 excluded from backups. Revoking consent deletes the reports and the
 history, and the revoke returns once they are gone. A file it cannot
-delete is reported to JavaScript; the module still records nothing more
-in that process, and the next revoke or denied start deletes again.
+delete is reported to JavaScript. The cleanup then stays pending on
+disk: the module keeps and reads back nothing, and recording cannot be
+switched on again until a retried cleanup deletes everything.
 
 The JavaScript looks the module up without importing anything native.
 An app binary built before the module, an Android build, a bare React

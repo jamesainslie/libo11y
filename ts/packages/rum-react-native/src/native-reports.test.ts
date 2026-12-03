@@ -298,6 +298,18 @@ test("a report maps to the context at or before its end, not a screen opened jus
   );
 });
 
+test("a process's first consented time survives the eviction of its first entry", () => {
+  // The module stamps every entry with when its process first wrote under consent.
+  const history = [
+    entry({ at: 1_100_000, pid: 50, processStart: 990_000, viewId: "kept", since: 1_000_000 }),
+  ];
+  assert.equal(
+    attributeReport({ id: "h", kind: "hang", begin: 1_050_000, end: 1_200_000, pid: 50 }, history, 9_000_000)
+      ?.viewId,
+    "kept",
+  );
+});
+
 test("a report whose window starts before its process's first context is not attributed", () => {
   const history = [
     entry({ at: 1_000_000, pid: 50, processStart: 990_000, viewId: "granted" }),
@@ -1044,4 +1056,105 @@ test("a cleanup the module could not finish still stops it, and a later denied s
   later = [];
   await start(raw, "denied" as "pending");
   assert.deepEqual(raw.history, [], "the next start did not delete again");
+});
+
+test("a report whose summary the pipeline dropped is not acknowledged", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const native = libo11yNativeFrom(raw);
+  assert.ok(native);
+  const h = await harness(
+    {
+      consent: { initial: "granted" },
+      attrReplacer: (key, value) => {
+        if (key === "o11y.rum.summary.errors.crash") throw new Error("replacer");
+        return [key, value];
+      },
+      rum: {
+        sessionSampleRate: 1,
+        collectors: [errorsWith(errorsEnv(native), { nativePollMillis: [0, LATER] })],
+      },
+    },
+    { timeOrigin: TIME_ORIGIN },
+  );
+  open = h;
+  await h.idle();
+  raw.history.push(
+    entry({
+      at: TIME_ORIGIN - 60_000,
+      pid: 40,
+      processStart: TIME_ORIGIN - 90_000,
+      sessionId: h.telemetry.rum.sessionId() ?? "",
+      viewId: "v-old",
+    }),
+  );
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await h.idle();
+  assert.equal(h.events("o11y.rum.error").length, 1);
+  assert.equal(raw.diagnostics.length, 1, "acknowledged though its summary was dropped");
+  assert.equal(
+    (raw.history as NativeContextEntry[]).filter((e) => e.report === "c").length,
+    0,
+    "marked counted though its summary was dropped",
+  );
+});
+
+test("a report is acknowledged only once its count mark is on disk", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const { h } = await startWithOld(raw);
+  const write = raw.recordContext.bind(raw);
+  let failMarks = true;
+  raw.recordContext = (json) => {
+    if (!json.includes('"late":true')) return write(json);
+    if (failMarks) return false;
+    // The module writes it a moment later.
+    return new Promise((resolve) => setTimeout(() => resolve(write(json)), 20));
+  };
+  const marksAtAck: number[] = [];
+  const ack = raw.acknowledgeDiagnostics.bind(raw);
+  raw.acknowledgeDiagnostics = (ids) => {
+    marksAtAck.push((raw.history as NativeContextEntry[]).filter((e) => e.late === true).length);
+    ack(ids);
+  };
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await h.idle();
+  assert.equal(raw.diagnostics.length, 1, "acknowledged though its mark was not written");
+  failMarks = false;
+  pollNow();
+  await h.idle();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(raw.diagnostics, []);
+  assert.ok(
+    marksAtAck.every((n) => n > 0),
+    `acknowledged before the mark was written: ${marksAtAck}`,
+  );
+});
+
+test("nothing is read or recorded while the module cannot be enabled", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const set = raw.setRecording.bind(raw);
+  // A cleanup an earlier revoke left unfinished still fails, so recording cannot start.
+  raw.setRecording = (on) => {
+    if (on) throw new Error("cleanup pending");
+    return set(on);
+  };
+  let reads = 0;
+  const pending = raw.pendingDiagnostics.bind(raw);
+  raw.pendingDiagnostics = () => {
+    reads++;
+    return pending();
+  };
+  raw.recording = true;
+  raw.history.push(
+    entry({ at: TIME_ORIGIN - 60_000, pid: 40, processStart: TIME_ORIGIN - 90_000, viewId: "v-old" }),
+  );
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  const h = await start(raw);
+  await h.idle();
+  pollNow();
+  await h.idle();
+  assert.equal(reads, 0, "the module was read without a successful enable");
+  assert.deepEqual(h.events("o11y.rum.error"), []);
+  assert.equal(raw.diagnostics.length, 1);
 });

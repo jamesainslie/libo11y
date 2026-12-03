@@ -199,6 +199,22 @@ test("a fatal error marks the native context fatal after the summary, so its nat
   assert.equal(last?.seq, 1, "written after the crash path sent the screen's first summary");
 });
 
+test("a fatal error reaches the previous handler only once the fatal context is written", async () => {
+  const raw = fakeNativeModule();
+  const write = raw.recordContext.bind(raw);
+  // The module writes on its own queue, a moment after the call.
+  raw.recordContext = (json) => new Promise((resolve) => setTimeout(() => resolve(write(json)), 30));
+  const native = libo11yNativeFrom(raw);
+  assert.ok(native);
+  const { eu, handler } = await setup({ native }, undefined, undefined, 2_000);
+  await new Promise((r) => setTimeout(r, 60));
+  handler()(boom(), true);
+  for (let i = 0; i < 500 && eu.calls.length === 0; i++) await new Promise((r) => setTimeout(r, 1));
+  const fatalAtCrash = (raw.history.at(-1) as { fatal?: boolean } | undefined)?.fatal === true;
+  assert.equal(eu.calls.length, 1);
+  assert.equal(fatalAtCrash, true, "the process crashed before its fatal context was written");
+});
+
 test("a fatal error whose flush hangs still reaches the previous handler after the deadline", async () => {
   const { h, eu, handler } = await setup({}, undefined, {}, 20);
   const t = runtimeOf(h.telemetry)?.telemetry;

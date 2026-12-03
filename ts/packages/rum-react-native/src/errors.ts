@@ -193,8 +193,8 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
         } catch (err) {
           diag.warn("o11y: rum: emitting the summary before a crash failed", err);
         }
-        nativeReports?.fatal();
-        rt.telemetry.forceFlush().then(go, go);
+        // The crash waits for the flush and for the fatal context, within the deadline.
+        Promise.all([nativeReports?.fatal(), rt.telemetry.forceFlush()]).then(go, go);
       };
       if (utils !== undefined && previous !== undefined) utils.setGlobalHandler(handler);
 

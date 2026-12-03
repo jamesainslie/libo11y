@@ -142,7 +142,7 @@ export const LONG_PRESS_MILLIS = 500;
 
 // @public
 export interface NativeReports {
-    fatal(): void;
+    fatal(): Promise<unknown>;
     stop(): void;
 }
 
