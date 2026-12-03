@@ -37,6 +37,9 @@ func TestGateway(t *testing.T) {
 		"Sink latency", "Sink exports by outcome",
 		"Attributes removed by policy", "Aggregator series by metric",
 		"Symbolicated frames by result", "Source map uploads by outcome",
+		"Pipeline stages",
+		"Stage latency", "Time share by stage",
+		"Batch size", "HTTP request p99 by route",
 	}
 	if got := titlesOf(d); !slices.Equal(got, want) {
 		t.Errorf("panels\n got %q\nwant %q", got, want)
@@ -59,6 +62,7 @@ func TestGateway(t *testing.T) {
 	if p := panelByTitle(t, d, "Sink latency"); len(p.Targets) != 2 {
 		t.Errorf("Sink latency has %d targets, want p50 and p99", len(p.Targets))
 	}
+	pipelineStages(t, d)
 	for _, p := range panelsOf(d) {
 		if p.Type == "text" {
 			continue
@@ -125,5 +129,46 @@ func TestGatewayLinks(t *testing.T) {
 	}
 	if !slices.ContainsFunc(urls, func(u string) bool { return strings.HasPrefix(u, "/d/libo11y-rum-overview") }) {
 		t.Errorf("the gateway dashboard does not link to the overview: %q", urls)
+	}
+}
+
+// pipelineStages checks the Pipeline stages row: stage latency and batch
+// size quantiles, each stage's share of the time, and HTTP latency by
+// route.
+func pipelineStages(t *testing.T, d dash.Dashboard) {
+	t.Helper()
+	if p := panelByTitle(t, d, "Pipeline stages"); p.Type != "row" {
+		t.Errorf("Pipeline stages is a %s panel, want a row", p.Type)
+	}
+	for title, want := range map[string]struct {
+		unit    string
+		queries []string
+	}{
+		"Stage latency": {"s", []string{
+			`histogram_quantile(0.5, sum by (le, o11yrum_stage) (rate(o11yrum_stage_duration_seconds_bucket{job=~"$gateway"}[$__rate_interval])))`,
+			`histogram_quantile(0.99, sum by (le, o11yrum_stage) (rate(o11yrum_stage_duration_seconds_bucket{job=~"$gateway"}[$__rate_interval])))`,
+		}},
+		"Time share by stage": {"percentunit", []string{
+			`sum by (o11yrum_stage) (rate(o11yrum_stage_duration_seconds_sum{job=~"$gateway"}[$__rate_interval])) / scalar(sum(rate(o11yrum_stage_duration_seconds_sum{job=~"$gateway"}[$__rate_interval])))`,
+		}},
+		"Batch size": {"bytes", []string{
+			`histogram_quantile(0.5, sum by (le, o11yrum_signal) (rate(o11yrum_batch_size_bytes_bucket{job=~"$gateway"}[$__rate_interval])))`,
+			`histogram_quantile(0.99, sum by (le, o11yrum_signal) (rate(o11yrum_batch_size_bytes_bucket{job=~"$gateway"}[$__rate_interval])))`,
+		}},
+		"HTTP request p99 by route": {"s", []string{
+			`histogram_quantile(0.99, sum by (le, http_route) (rate(http_server_request_duration_seconds_bucket{job=~"$gateway"}[$__rate_interval])))`,
+		}},
+	} {
+		p := panelByTitle(t, d, title)
+		var got []string
+		for _, tg := range p.Targets {
+			got = append(got, queryOf(tg))
+		}
+		if p.Type != "timeseries" || p.Unit != want.unit || !slices.Equal(got, want.queries) {
+			t.Errorf("%s: %s in %s with queries\n%q\nwant a timeseries in %s with\n%q", title, p.Type, p.Unit, got, want.unit, want.queries)
+		}
+		if !strings.Contains(p.Description, "app picker does not apply") {
+			t.Errorf("%q does not say the app picker does not apply", title)
+		}
 	}
 }

@@ -103,6 +103,7 @@ func NewHandler(opts ...Option) (*Handler, error) {
 	if s.sdk != nil {
 		h.log = s.sdk.Logger()
 		h.tel = newTelemetry(s.sdk.MeterProvider(), h.log)
+		h.tel.withTracer(s.sdk.TracerProvider())
 	} else {
 		h.tel = newTelemetry(nil, nil)
 	}

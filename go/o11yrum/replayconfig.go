@@ -139,18 +139,32 @@ func (r ReplayConfig) validateRead(listen string) error {
 	if r.ReadTokenFile == "" {
 		return errors.New("replay.read_listen needs replay.read_token_file")
 	}
-	rh, rp, err := net.SplitHostPort(r.ReadListen)
-	if err != nil {
+	if _, _, err := net.SplitHostPort(r.ReadListen); err != nil {
 		return fmt.Errorf("replay.read_listen %q: %w", r.ReadListen, err)
 	}
-	lh, lp, err := net.SplitHostPort(listen)
+	clash, err := listenOverlaps(r.ReadListen, listen)
 	if err != nil {
 		return fmt.Errorf("listen %q: %w", listen, err)
 	}
-	if rp == lp && rp != "0" && (rh == lh || wildcardHost(rh) || wildcardHost(lh)) {
+	if clash {
 		return fmt.Errorf("replay.read_listen %q overlaps listen %q: the read API must have its own address, never the ingest one", r.ReadListen, listen)
 	}
 	return nil
+}
+
+// listenOverlaps reports whether listen address a would bind the same
+// port as b on a shared interface. Port 0 picks a free port, so it never
+// overlaps. The error is b's: a is checked by the caller.
+func listenOverlaps(a, b string) (bool, error) {
+	ah, ap, err := net.SplitHostPort(a)
+	if err != nil {
+		return false, err
+	}
+	bh, bp, err := net.SplitHostPort(b)
+	if err != nil {
+		return false, err
+	}
+	return ap == bp && ap != "0" && (ah == bh || wildcardHost(ah) || wildcardHost(bh)), nil
 }
 
 // wildcardHost reports whether a listen host binds every interface.

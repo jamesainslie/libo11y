@@ -15,6 +15,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	codepb "google.golang.org/genproto/googleapis/rpc/code"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -40,12 +42,26 @@ type rejection struct {
 // rate limit, decoding, app admission, validation, enrichment,
 // symbolication, export and then metric derivation.
 // Each stage is a method so later stages slot in without restructuring.
+//
+// The request gets an o11yrum.ingest span, and each stage a child span and
+// a point on o11yrum.stage.duration, so a slow batch shows which stage
+// held it up.
 func (h *Handler) ingest(w http.ResponseWriter, r *http.Request, sig Signal) {
 	arrived := h.now()
 	rep := newBatchReport()
-	defer func() { h.tel.report(r.Context(), sig, rep) }()
+	ctx, span := h.tel.startIngest(r.Context(), sig)
+	r = r.WithContext(ctx)
+	defer func() {
+		span.SetAttributes(attribute.String(telApp, rep.app),
+			attribute.String(telOutcome, rep.outcome), attribute.String(telReason, rep.reason))
+		span.End()
+		h.tel.report(ctx, sig, rep)
+	}()
 	refuse := func(corsOrigins map[string]bool, rej rejection) {
 		rep.reject(rej.reason)
+		if rej.status >= http.StatusInternalServerError {
+			span.SetStatus(codes.Error, rej.reason)
+		}
 		h.rejectOTLP(w, r, corsOrigins, rej)
 	}
 	if r.Method != http.MethodPost {
@@ -53,97 +69,174 @@ func (h *Handler) ingest(w http.ResponseWriter, r *http.Request, sig Signal) {
 		refuse(h.origins, rejection{status: http.StatusMethodNotAllowed, reason: "method"})
 		return
 	}
+	st := h.tel.stage(ctx, stageEdge, sig)
 	receiver, rej := h.edge(r)
+	st.end()
 	if rej != nil {
 		refuse(h.origins, *rej)
 		return
 	}
-	d, err := decodeBody(sig, r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"),
-		r.Body, h.cfg.Edge.MaxBodyBytes, h.cfg.Edge.MaxDecompressedBytes)
+	d, err := h.decode(ctx, r, sig)
 	if err != nil {
 		refuse(h.origins, decodeRejection(err))
 		return
 	}
-	service, err := batchService(sig, d)
-	if err != nil {
-		reason := "mixed_service"
-		if errors.Is(err, errMissingService) {
-			reason = "missing_service"
-		}
-		refuse(h.origins, rejection{status: http.StatusBadRequest, reason: reason})
+	h.tel.batchSized(ctx, sig, d.json, d.size)
+	st = h.tel.stage(ctx, stageAdmit, sig)
+	service, a, ci, refused, done := h.admitBatch(r, sig, d, receiver, arrived, rep)
+	st.end()
+	if refused != nil {
+		refuse(refused.corsOrigins, refused.rejection)
 		return
 	}
-	if service == "" { // an empty batch
+	if done { // an empty batch
 		rep.accept(nil)
 		h.respond(w, r, h.origins, sig, d.json, nil)
 		return
 	}
-	if _, ok := h.apps[service]; ok {
-		rep.app = service
-	}
-	a, rej := h.admit(r, service)
-	if rej != nil {
-		refuse(nil, *rej)
-		return
-	}
-	ci := h.clientInfo(r, receiver, arrived)
 	v := &validator{policy: a.policy, limits: h.cfg.Limits}
 	var drops dropCounts
 	var remaining int
 	b := Batch{Service: service, Signal: sig}
 	switch sig {
 	case SignalTraces:
+		st = h.tel.stage(ctx, stageValidate, sig)
 		drops = v.traces(d.traces)
+		st.end()
+		st = h.tel.stage(ctx, stageEnrich, sig)
 		enrich(sig, d, ci)
-		h.symbols.traces(r.Context(), service, a.namespace, d.traces)
+		st.end()
+		st = h.tel.stage(ctx, stageSymbolicate, sig)
+		h.symbols.traces(st.ctx, service, a.namespace, d.traces)
+		st.end()
 		remaining = d.traces.SpanCount()
 		d.traces.MarkReadOnly()
 		b.Traces = d.traces
 	case SignalLogs:
+		st = h.tel.stage(ctx, stageValidate, sig)
 		drops = v.logs(d.logs)
+		st.end()
+		st = h.tel.stage(ctx, stageEnrich, sig)
 		enrich(sig, d, ci)
-		h.symbols.logs(r.Context(), service, a.namespace, d.logs)
+		st.end()
+		st = h.tel.stage(ctx, stageSymbolicate, sig)
+		h.symbols.logs(st.ctx, service, a.namespace, d.logs)
+		st.end()
 		remaining = d.logs.LogRecordCount()
 		d.logs.MarkReadOnly()
 		b.Logs = d.logs
 	case SignalMetrics:
 		// App metrics never reach the sinks: they are re-aggregated into
 		// the gateway's own metrics, or dropped without a producer.
+		st = h.tel.stage(ctx, stageValidate, sig)
 		drops = v.metrics(d.metrics)
+		st.end()
 		if h.derive == nil {
 			if n := metricPoints(d.metrics); n > 0 {
 				drops[reasonNoProducer] += n
 			}
 			break
 		}
+		st = h.tel.stage(ctx, stageDerive, sig)
 		for reason, n := range h.derive.appMetrics(service, d.metrics) {
 			drops[reason] += n
 		}
+		st.end()
 	}
 	rep.validated(drops, v.attrsRemoved)
 	if remaining > 0 {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sinkTimeout)
+		sinkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sinkTimeout)
 		defer cancel()
-		ctx, partial := withPartialRecorder(ctx)
-		if err := exportAll(ctx, h.sinks, b); err != nil {
-			h.log.WarnContext(ctx, "o11yrum: sink export failed",
+		sinkCtx, partial := withPartialRecorder(sinkCtx)
+		exp := h.tel.stage(sinkCtx, stageExport, sig)
+		err := exportAll(exp.ctx, h.sinks, b)
+		exp.end()
+		if err != nil {
+			h.log.WarnContext(exp.ctx, "o11yrum: sink export failed",
 				slog.String("o11yrum.app", service), slog.Any("error", err))
+			// Any sink failure is the gateway's to report, whatever status
+			// the client gets for it.
+			span.SetStatus(codes.Error, "sink")
 			refuse(a.origins, classifySinkRejection(err))
 			return
 		}
 		if rejected := min(partial.rejected(), int64(remaining)); rejected > 0 {
 			drops[reasonSinkPartial] += rejected
-			h.log.WarnContext(ctx, "o11yrum: collector rejected records in partial success",
+			h.log.WarnContext(exp.ctx, "o11yrum: collector rejected records in partial success",
 				slog.String("o11yrum.app", service),
 				slog.String("o11yrum.signal", string(sig)),
 				slog.Int64("o11yrum.records.rejected", rejected))
 		}
 		// Derivation runs only once the sinks hold the batch: a 503 makes
 		// the client retry it, and counting it first would count it twice.
-		h.derived(b)
+		if h.derives(b) {
+			st = h.tel.stage(ctx, stageDerive, sig)
+			h.derived(b)
+			st.end()
+		}
 	}
 	rep.accept(drops)
 	h.respond(w, r, a.origins, sig, d.json, drops)
+}
+
+// admitRejection is a refusal from admitBatch with the CORS origins its
+// response may name.
+type admitRejection struct {
+	rejection
+	corsOrigins map[string]bool
+}
+
+// admitBatch finds the batch's one service, checks the request may send
+// for its app, and resolves what enrichment needs about the client. done
+// reports an empty batch, which needs nothing more.
+func (h *Handler) admitBatch(r *http.Request, sig Signal, d decoded, receiver netip.Addr, arrived time.Time, rep *batchReport) (service string, a *app, ci clientInfo, rej *admitRejection, done bool) {
+	service, err := batchService(sig, d)
+	if err != nil {
+		reason := "mixed_service"
+		if errors.Is(err, errMissingService) {
+			reason = "missing_service"
+		}
+		return "", nil, clientInfo{}, &admitRejection{rejection{status: http.StatusBadRequest, reason: reason}, h.origins}, false
+	}
+	if service == "" {
+		return "", nil, clientInfo{}, nil, true
+	}
+	if _, ok := h.apps[service]; ok {
+		rep.app = service
+	}
+	a, refused := h.admit(r, service)
+	if refused != nil {
+		return "", nil, clientInfo{}, &admitRejection{*refused, nil}, false
+	}
+	return service, a, h.clientInfo(r, receiver, arrived), nil, false
+}
+
+// decode reads, inflates and decodes the request body, timing each as a
+// stage: read is the network read, so a slow client shows there, and
+// inflate is recorded only for a compressed body.
+func (h *Handler) decode(ctx context.Context, r *http.Request, sig Signal) (decoded, error) {
+	isJSON, err := otlpContentType(r.Header.Get("Content-Type"))
+	if err != nil {
+		return decoded{}, err
+	}
+	st := h.tel.stage(ctx, stageRead, sig)
+	raw, inflate, err := readRaw(r.Body, r.Header.Get("Content-Encoding"), h.cfg.Edge.MaxBodyBytes)
+	st.end()
+	if err != nil {
+		return decoded{}, err
+	}
+	st = stageTimer{}
+	if inflate {
+		st = h.tel.stage(ctx, stageInflate, sig)
+	}
+	raw, err = inflateCapped(raw, inflate, h.cfg.Edge.MaxDecompressedBytes)
+	st.end()
+	if err != nil {
+		return decoded{}, err
+	}
+	st = h.tel.stage(ctx, stageDecode, sig)
+	defer st.end()
+	return unmarshalBatch(sig, isJSON, raw)
 }
 
 // edge runs the checks every endpoint applies before reading the body:

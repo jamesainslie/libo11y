@@ -8,6 +8,30 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The command wraps its listeners with `o11yhttp`. Every request except
+  the probes gets a server span named after its endpoint and the standard
+  HTTP server metrics. The instrumentation sees an allowlisted copy of the
+  request (method, path, body, a constant `Host` and the trace context
+  headers), so no client address, user agent or caller-chosen `Host`
+  reaches the gateway's telemetry. The public listener links a browser's
+  `traceparent` rather than adopting it, and ignores `baggage`.
+- Each OTLP request gets an `o11yrum.ingest` span with a child span per
+  pipeline stage (`edge`, `read`, `inflate`, `decode`, `admit`,
+  `validate`, `enrich`, `symbolicate`, `export` and `derive`), and an
+  `o11yrum.sink.export` span per sink. `inflate` runs only for a gzip
+  body and `derive` only when there is something to derive. Any sink
+  failure sets an error status on the ingest span.
+- `o11yrum.stage.duration` times each stage by `o11yrum.stage` and
+  `o11yrum.signal`, with buckets from 50µs to 2.5s.
+- `o11yrum.batch.size` records each request body's size after
+  decompression, by `o11yrum.signal` and `o11yrum.encoding`.
+- `telemetry.pprof_listen` serves `net/http/pprof` profiles on an address
+  of its own, off by default, and turns on mutex profiling while set. The
+  gateway refuses an address that shares a port with `listen` or
+  `replay.read_listen`.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

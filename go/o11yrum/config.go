@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -66,6 +67,36 @@ type TelemetryConfig struct {
 	// ServiceName is the gateway's own service.name. Default
 	// o11yrum-gateway.
 	ServiceName string `yaml:"service_name"`
+	// PprofListen is the address the o11yrum-gateway command serves Go's
+	// net/http/pprof profiles on, for a profiler such as Pyroscope to
+	// scrape. Empty, the default, serves none. Profiles expose the
+	// process's internals, so keep it cluster-internal like
+	// replay.read_listen. The library ignores it.
+	PprofListen string `yaml:"pprof_listen"`
+}
+
+// validate checks the pprof listener against the ingest and replay read
+// addresses: profiles must never be served on the public listener.
+func (t TelemetryConfig) validate(listen, readListen string) error {
+	if t.PprofListen == "" {
+		return nil
+	}
+	if _, _, err := net.SplitHostPort(t.PprofListen); err != nil {
+		return fmt.Errorf("telemetry.pprof_listen %q: %w", t.PprofListen, err)
+	}
+	for _, other := range []struct{ name, addr string }{{"listen", listen}, {"replay.read_listen", readListen}} {
+		if other.addr == "" {
+			continue
+		}
+		clash, err := listenOverlaps(t.PprofListen, other.addr)
+		if err != nil {
+			return fmt.Errorf("%s %q: %w", other.name, other.addr, err)
+		}
+		if clash {
+			return fmt.Errorf("telemetry.pprof_listen %q overlaps %s %q: profiles must have their own address", t.PprofListen, other.name, other.addr)
+		}
+	}
+	return nil
 }
 
 // EdgeConfig holds the checks applied to every request before decoding.
@@ -446,6 +477,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.Replay.validateRead(c.Listen); err != nil {
+		return err
+	}
+	if err := c.Telemetry.validate(c.Listen, c.Replay.ReadListen); err != nil {
 		return err
 	}
 	seen := make(map[string]bool, len(c.Apps))

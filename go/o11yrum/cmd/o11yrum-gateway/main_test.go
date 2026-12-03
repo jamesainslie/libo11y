@@ -114,8 +114,9 @@ func waitForListening(t *testing.T, r io.Reader) string {
 
 // Lines the gateway writes when a listener is up.
 const (
-	listeningMarker     = "o11yrum-gateway: listening on "
-	readListeningMarker = "o11yrum-gateway: replay read API listening on "
+	listeningMarker      = "o11yrum-gateway: listening on "
+	readListeningMarker  = "o11yrum-gateway: replay read API listening on "
+	pprofListeningMarker = "o11yrum-gateway: pprof listening on "
 )
 
 // waitForAddresses reads the gateway's stderr until it has written a line

@@ -43,6 +43,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -79,6 +80,10 @@ func buildVersion() string {
 	info, _ := debug.ReadBuildInfo() // nil when the binary carries none
 	return resolveVersion(version, info)
 }
+
+// mutexProfileFraction samples one in this many mutex contention events
+// while profiles are served.
+const mutexProfileFraction = 10
 
 // Shutdown budget. With shutdown_delay 0 and no preStop sleep, they stay
 // inside Kubernetes' default 30s termination grace period, so the final
@@ -322,44 +327,49 @@ func serve(ctx context.Context, cfg *o11yrum.Config, sink *o11yrum.OTLPSink, sto
 	}
 	defer func() { _ = h.Close() }()
 
-	mux := http.NewServeMux()
-	mux.Handle("/_o11y/", h)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	// Readiness fails from the moment shutdown begins, before the
-	// listener closes, so a load balancer probing it stops sending traffic.
+	// Every listener is bound before anything is served, so a failure
+	// stops the command at once. The replay read API and the profiles each
+	// get a listener of their own, never mounted on the public mux the
+	// ingress routes to.
+	type listener struct {
+		name, addr string
+		srv        *http.Server
+		ln         net.Listener
+	}
 	var draining atomic.Bool
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if draining.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	})
-	srv := newServer(mux, stderr)
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Listen)
-	if err != nil {
-		return err
-	}
-	servers := []*http.Server{srv}
-	serveErr := make(chan error, 2)
-	// The replay read API gets its own listener, bound before anything is
-	// served so a failure stops the command at once. It is never mounted
-	// on mux, which the public ingress routes to.
-	var readLn net.Listener
+	listeners := []*listener{{name: "", addr: cfg.Listen, srv: newServer(instrument(newMux(h, &draining), sdk, true), stderr)}}
 	if cfg.Replay.ReadListen != "" {
-		if readLn, err = (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Replay.ReadListen); err != nil {
-			_ = ln.Close()
-			return fmt.Errorf("replay read API: %w", err)
+		listeners = append(listeners, &listener{
+			name: "replay read API ", addr: cfg.Replay.ReadListen,
+			srv: newServer(instrument(h.ReplayReadHandler(), sdk, false), stderr),
+		})
+	}
+	if cfg.Telemetry.PprofListen != "" {
+		// Sample one in mutexProfileFraction contention events for the
+		// mutex profile, enough to find a contended lock at little cost.
+		runtime.SetMutexProfileFraction(mutexProfileFraction)
+		listeners = append(listeners, &listener{name: "pprof ", addr: cfg.Telemetry.PprofListen, srv: newPprofServer(stderr)})
+	}
+	for i, l := range listeners {
+		if l.ln, err = (&net.ListenConfig{}).Listen(ctx, "tcp", l.addr); err != nil {
+			for _, bound := range listeners[:i] {
+				_ = bound.ln.Close()
+			}
+			if l.name == "" {
+				return err
+			}
+			return fmt.Errorf("%s: %w", strings.TrimSpace(l.name), err)
 		}
-		readSrv := newServer(h.ReplayReadHandler(), stderr)
-		servers = append(servers, readSrv)
-		go func() { serveErr <- readSrv.Serve(readLn) }()
 	}
-	_, _ = fmt.Fprintf(stderr, "o11yrum-gateway: listening on %s\n", ln.Addr())
-	if readLn != nil {
-		_, _ = fmt.Fprintf(stderr, "o11yrum-gateway: replay read API listening on %s\n", readLn.Addr())
+	servers := make([]*http.Server, len(listeners))
+	serveErr := make(chan error, len(listeners))
+	for i, l := range listeners {
+		servers[i] = l.srv
+		_, _ = fmt.Fprintf(stderr, "o11yrum-gateway: %slistening on %s\n", l.name, l.ln.Addr())
 	}
-	go func() { serveErr <- srv.Serve(ln) }()
+	for _, l := range listeners {
+		go func() { serveErr <- l.srv.Serve(l.ln) }()
+	}
 	// The reloader stops before serve returns, and so before the handler
 	// closes and before run's caller reads stderr.
 	reloadCtx, stopReload := context.WithCancel(ctx)

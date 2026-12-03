@@ -7,6 +7,10 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- A Pipeline stages row on the gateway dashboard: p50 and p99 latency by ingest stage, each stage's share of pipeline time, decompressed batch size p50 and p99 by signal, and HTTP request p99 by route. It reads the gateway's new `o11yrum_stage_duration_seconds`, `o11yrum_batch_size_bytes` and `http_server_request_duration_seconds` histograms, which the metric catalog now records.
+
 ## [0.1.1] - 2026-11-28
 
 ### Fixed

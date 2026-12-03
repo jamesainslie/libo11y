@@ -60,6 +60,9 @@ func TestParseConfigRefuses(t *testing.T) {
 		"bad sink proto":   {"sinks: {otlp: {protocol: http/json}}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "sinks.otlp: protocol"},
 		"bad sink comp":    {"sinks: {otlp: {compression: zstd}}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "sinks.otlp: compression"},
 		"neg sink timeout": {"sinks: {otlp: {timeout: -1s}}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "sinks.otlp: timeout"},
+		"pprof bad addr":   {"telemetry: {pprof_listen: nope}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "telemetry.pprof_listen"},
+		"pprof on ingest":  {"listen: \":8080\"\ntelemetry: {pprof_listen: \"127.0.0.1:8080\"}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "telemetry.pprof_listen"},
+		"pprof on read":    {"replay: {read_listen: \"127.0.0.1:9090\", read_token_file: t}\ntelemetry: {pprof_listen: \"0.0.0.0:9090\"}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "telemetry.pprof_listen"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseConfig([]byte(tc.yaml))

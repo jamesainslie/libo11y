@@ -112,10 +112,16 @@ func registerSeriesGauge(mp metric.MeterProvider, agg *aggregate.Aggregator) (me
 	return reg, nil
 }
 
+// derives reports whether derived would do anything for b, so the
+// derive stage is timed only when it runs.
+func (h *Handler) derives(b Batch) bool {
+	return h.derive != nil && b.Signal == SignalLogs
+}
+
 // derived feeds an exported batch to the deriver. Only logs carry view
 // summaries and the events operator metrics count.
 func (h *Handler) derived(b Batch) {
-	if h.derive != nil && b.Signal == SignalLogs {
+	if h.derives(b) {
 		h.derive.logs(b.Service, b.Logs)
 	}
 }

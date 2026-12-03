@@ -26,10 +26,12 @@ Every Prometheus metric below is verified against `ops/internal/catalog/testdata
 | `o11y_rum_vital_ttfb_seconds` | `histogram` | `geo_country_iso_code`, `o11y_rum_browser_family`, `o11y_rum_connection_effective`, `o11y_rum_device_class`, `o11y_rum_view_name`, `o11y_rum_vital_rating`, `service_name` |
 | `o11yrum_aggregator_series` | `gauge` | `o11yrum_metric` |
 | `o11yrum_attributes_removed_total` | `counter` | `o11yrum_app`, `o11yrum_signal` |
+| `o11yrum_batch_size_bytes` | `histogram` | `o11yrum_encoding`, `o11yrum_signal` |
 | `o11yrum_batches_total` | `counter` | `o11yrum_app`, `o11yrum_outcome`, `o11yrum_reason`, `o11yrum_signal` |
 | `o11yrum_records_dropped_total` | `counter` | `o11yrum_app`, `o11yrum_reason`, `o11yrum_signal` |
 | `o11yrum_sink_duration_seconds` | `histogram` | `o11yrum_outcome`, `o11yrum_sink` |
 | `o11yrum_sourcemaps_uploads_total` | `counter` | `o11yrum_app`, `o11yrum_outcome` |
+| `o11yrum_stage_duration_seconds` | `histogram` | `o11yrum_signal`, `o11yrum_stage` |
 | `o11yrum_symbolication_frames_total` | `counter` | `o11yrum_app`, `o11yrum_result` |
 <!-- generated:end ops:exported-metrics -->
 

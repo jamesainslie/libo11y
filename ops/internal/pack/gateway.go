@@ -19,16 +19,23 @@ const (
 
 // gatewayDashboard shows the gateway's own telemetry: the requests it
 // takes and refuses, what validation and the attribute policy remove, its
-// sinks, the derived metric aggregator, and symbolication.
+// sinks, the derived metric aggregator, symbolication, and the time each
+// ingest pipeline stage takes.
 func gatewayDashboard(t thresholds.Thresholds) dash.Dashboard {
 	batches := `o11yrum_batches_total{` + selGatewayApp + `}`
 	rejected := `o11yrum_batches_total{` + selGatewayApp + `, o11yrum_outcome="rejected"}`
 	sinkBuckets := `o11yrum_sink_duration_seconds_bucket{` + selGateway + `}`
 	rate := func(series string) string { return `rate(` + series + `[$__rate_interval])` }
 	byRate := func(by, series string) string { return `sum by (` + by + `) (` + rate(series) + `)` }
-	sinkQuantile := func(q string) string {
-		return `histogram_quantile(` + q + `, sum by (le, o11yrum_sink) (` + rate(sinkBuckets) + `))`
+	// quantile is a histogram quantile at each step, by one label.
+	quantile := func(q, by, buckets string) string {
+		return `histogram_quantile(` + q + `, sum by (le, ` + by + `) (` + rate(buckets) + `))`
 	}
+	sinkQuantile := func(q string) string { return quantile(q, "o11yrum_sink", sinkBuckets) }
+	stageBuckets := `o11yrum_stage_duration_seconds_bucket{` + selGateway + `}`
+	stageSum := `o11yrum_stage_duration_seconds_sum{` + selGateway + `}`
+	sizeBuckets := `o11yrum_batch_size_bytes_bucket{` + selGateway + `}`
+	httpBuckets := `http_server_request_duration_seconds_bucket{` + selGateway + `}`
 	amber, red := t.GatewayRejectionRatio, 2*t.GatewayRejectionRatio
 	sinkSlow := t.SinkP99Seconds
 
@@ -74,7 +81,7 @@ func gatewayDashboard(t thresholds.Thresholds) dash.Dashboard {
 	return dash.Dashboard{
 		UID:         gatewayUID,
 		Title:       "libo11y RUM: gateway",
-		Description: "The o11yrum gateway's own telemetry: requests, rejections, validation, sinks, the derived metric aggregator and symbolication.",
+		Description: "The o11yrum gateway's own telemetry: requests, rejections, validation, sinks, the derived metric aggregator, symbolication and pipeline stage timings.",
 		Tags:        []string{"rum", "gateway"},
 		Variables:   []dash.Variable{varProm, varGateway, varGatewayApp},
 		Links: []dash.Link{
@@ -125,6 +132,39 @@ func gatewayDashboard(t thresholds.Thresholds) dash.Dashboard {
 						`sum by (o11yrum_app, o11yrum_outcome) (increase(o11yrum_sourcemaps_uploads_total{`+selGatewayApp+`}[$__range]))`, "")},
 					Overrides: []any{rename("Value", "uploads")}, Transforms: []any{hideTime()}, Options: sortedTable("uploads"),
 				},
+			},
+			{{Type: "row", Title: "Pipeline stages"}},
+			{
+				{
+					Type: "timeseries", Title: "Stage latency", W: 12, Datasource: &dash.Prometheus,
+					Description: "The median and 99th percentile of each ingest pipeline stage for one batch: edge (client address and rate limit), read (reading the body off the connection, so a slow client shows here), inflate (gunzip, only for compressed bodies), decode (parsing the OTLP payload), admit (service and app checks, user agent parsing), validate, enrich, symbolicate, export (every sink) and derive (the derived metrics). Inflate and derive appear only when they have work. The app picker does not apply: stage timings carry no app label.",
+					Targets: []dash.Target{
+						dash.PromRange("A", quantile("0.5", "o11yrum_stage", stageBuckets), "p50 {{o11yrum_stage}}"),
+						dash.PromRange("B", quantile("0.99", "o11yrum_stage", stageBuckets), "p99 {{o11yrum_stage}}"),
+					},
+					Unit: "s", Options: legendBottom(),
+				},
+				{
+					Type: "timeseries", Title: "Time share by stage", W: 12, Datasource: &dash.Prometheus,
+					Description: "Each stage's share of the time the gateway spent in the ingest pipeline, across every batch and signal. The stages run one after another, so the shares add up to 1 and the largest is where the time goes. Work between stages, such as the app checks and writing the response, is not counted. The app picker does not apply.",
+					Targets: []dash.Target{dash.PromRange("A",
+						`sum by (o11yrum_stage) (`+rate(stageSum)+`) / scalar(sum(`+rate(stageSum)+`))`, "{{o11yrum_stage}}")},
+					Unit: "percentunit", Options: legendBottom(),
+					Custom: map[string]any{"stacking": map[string]any{"mode": "normal", "group": "A"}, "fillOpacity": 50},
+				},
+			},
+			{
+				{
+					Type: "timeseries", Title: "Batch size", W: 12, Datasource: &dash.Prometheus,
+					Description: "The median and 99th percentile of one OTLP request body after decompression, by signal. A p99 near the decompressed size cap means clients are about to be refused. The app picker does not apply.",
+					Targets: []dash.Target{
+						dash.PromRange("A", quantile("0.5", "o11yrum_signal", sizeBuckets), "p50 {{o11yrum_signal}}"),
+						dash.PromRange("B", quantile("0.99", "o11yrum_signal", sizeBuckets), "p99 {{o11yrum_signal}}"),
+					},
+					Unit: "bytes", Options: legendBottom(),
+				},
+				timeseries("HTTP request p99 by route", "The 99th percentile of one HTTP request by endpoint, such as /_o11y/v1/logs, measured around the whole handler. It includes reading the body, so a slow client raises it. The app picker does not apply.",
+					quantile("0.99", "http_route", httpBuckets), "{{http_route}}", "s"),
 			},
 		},
 	}

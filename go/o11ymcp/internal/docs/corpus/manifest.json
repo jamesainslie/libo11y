@@ -158,8 +158,8 @@
       "path": "agents/skills/libo11y/references/querying.md",
       "title": "Querying libo11y Telemetry (PromQL, LogQL, TraceQL)",
       "category": "skill",
-      "sha256": "ae837c45af7edebd612ff7eafa964497152e695a12396e296a0fe3a912963dd6",
-      "bytes": 5399
+      "sha256": "28b59bb273976cee0a7c9c8eab0c46b4191dbeb3f7a3dcd701ba11e3c28cc41f",
+      "bytes": 5570
     },
     {
       "path": "agents/skills/libo11y/references/rum/adapters.md",
@@ -333,8 +333,8 @@
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "8f2a1805521efa1b1def4bad1075e129753f544567a96df7706db1d7793f881c",
-      "bytes": 38282
+      "sha256": "251daa16bc18c3d45b9ad7f88bfa48427088a54516a477033cb4d7f2011e49b3",
+      "bytes": 41335
     },
     {
       "path": "go/o11ysql/README.md",
@@ -354,8 +354,8 @@
       "path": "ops/README.md",
       "title": "libo11y RUM ops pack",
       "category": "readme",
-      "sha256": "17d3a4e29a1defee1201589d9f2345378c9753171eadd098155efe83d254268a",
-      "bytes": 20029
+      "sha256": "713c58009a1046fac70956d7aca6891005bf0efd067ed453037cce6dbae30446",
+      "bytes": 20127
     },
     {
       "path": "python/README.md",
