@@ -10862,13 +10862,16 @@ modules.
   thread never waits on the disk.
 - It keeps the last 64 session and screen entries JavaScript writes, with
   the process ID and start time, so a report from an earlier launch maps
-  to the session and screen it happened in.
+  to the session and screen it happened in. Every entry also carries when
+  its process first wrote under consent, so that time outlasts the entry
+  that set it.
 
 Everything lives under the app's `Application Support/libo11y`, which is
 excluded from backups. Revoking consent deletes the reports and the
 history, and the revoke returns once they are gone. A file it cannot
-delete is reported to JavaScript; the module still records nothing more
-in that process, and the next revoke or denied start deletes again.
+delete is reported to JavaScript. The cleanup then stays pending on
+disk: the module keeps and reads back nothing, and recording cannot be
+switched on again until a retried cleanup deletes everything.
 
 The JavaScript looks the module up without importing anything native.
 An app binary built before the module, an Android build, a bare React
@@ -11359,11 +11362,12 @@ twice.
 A report of an earlier session keeps the decision that session had: it
 is sent when the session was kept, and when sampling left it out it is
 not sent but still counted in the summary. A report is acknowledged, and
-deleted from the module, once the pipeline took its record and a flush
-exported its record and summary to delivery or its retry queue, so a
-crash before the export does not lose it. Only then is it marked counted.
-A report whose record the pipeline dropped, as a failing `attrReplacer`
-does, stays for the next read. One read again after a failed flush sends
+deleted from the module, once the pipeline took its record and its
+summary, a flush exported them to delivery or its retry queue, and the
+module wrote the mark that it was counted, so a crash before then does
+not lose it. A report whose record or summary the pipeline dropped, as a
+failing `attrReplacer` does, or whose mark could not be written, stays
+for the next read. One read again after a failed flush sends
 its record and its summary again; one read again after it was marked
 counted sends its record but no summary.
 
@@ -11373,9 +11377,11 @@ report whose own batch did get through is sent, and counted, twice, and
 a record the batch processor drops when its queue is full is not seen.
 
 Revoking consent, or a launch that starts denied, returns once the
-module has deleted what it holds. When it cannot delete a file, it still
-stops recording in that process, the failure is logged, and the next
-revoke or denied start deletes again. The module reads
+module has deleted what it holds. When it cannot delete a file, the
+failure is logged, and nothing is recorded or read until a later
+cleanup succeeds: the next revoke or denied start, or the next grant,
+which retries it first. A fatal JavaScript error waits, within its
+deadline, for the flush and for its context to be marked fatal. The module reads
 its reports when `errors()` starts, 15 and 60 seconds later, then every
 minute while RUM records, because MetricKit delivers a moment after
 launch and sometimes later.
