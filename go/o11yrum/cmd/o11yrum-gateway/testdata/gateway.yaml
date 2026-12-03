@@ -7,6 +7,9 @@ shutdown_delay: 0s
 
 telemetry:
   service_name: o11yrum-gateway
+  # Serves net/http/pprof profiles for a profiler to scrape. Never route
+  # the ingress to it. Default empty: no profiles.
+  pprof_listen: 127.0.0.1:0
 
 edge:
   max_body_bytes: 524288

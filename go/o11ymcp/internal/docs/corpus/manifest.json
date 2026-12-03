@@ -4,7 +4,7 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "2151cbea2ad20615f5454f5eeb6995c90ecbfae2a527064dcac0034b427e4782",
+      "sha256": "a5f6ea9f98a4a61312e911e9ce308487e6c1768cc8c19af8f303a4c3c760cb43",
       "bytes": 38111
     },
     {
@@ -32,14 +32,14 @@
       "path": "agents/skills/libo11y-contributing/references/releases.md",
       "title": "Releases and Tag Routes",
       "category": "skill",
-      "sha256": "9567e9f4076e4945cfbfd5b2acb35f50e3eef590624f833dd0dbd166d31e8672",
+      "sha256": "5f22169710c7c1547d3c1285bcebd0a2a456dd8a02d7164c38341eef231b4da7",
       "bytes": 4110
     },
     {
       "path": "agents/skills/libo11y-contributing/references/repo-map.md",
       "title": "Repository Map",
       "category": "skill",
-      "sha256": "9e5720d31b45fc4b2b238126f6a7030ea2c086273a8886cbe1c3c6fde583a2a2",
+      "sha256": "26abaffe6b2b854c37aa8839edfdfb09be3234bb8d5520c17bc40bb91a5b2ce6",
       "bytes": 4999
     },
     {
@@ -60,7 +60,7 @@
       "path": "agents/skills/libo11y/references/concepts.md",
       "title": "libo11y Concepts and Data Model",
       "category": "skill",
-      "sha256": "67a860f49602f107c7761c49d07755c532950821e313da16d4b754b392bf8ed7",
+      "sha256": "dee893c97301b81af53e278c58fcdb1bc48d00c9c0814b96ae0381f4652274a6",
       "bytes": 11169
     },
     {
@@ -158,8 +158,8 @@
       "path": "agents/skills/libo11y/references/querying.md",
       "title": "Querying libo11y Telemetry (PromQL, LogQL, TraceQL)",
       "category": "skill",
-      "sha256": "ae837c45af7edebd612ff7eafa964497152e695a12396e296a0fe3a912963dd6",
-      "bytes": 5399
+      "sha256": "28b59bb273976cee0a7c9c8eab0c46b4191dbeb3f7a3dcd701ba11e3c28cc41f",
+      "bytes": 5570
     },
     {
       "path": "agents/skills/libo11y/references/rum/adapters.md",
@@ -333,8 +333,8 @@
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "8f2a1805521efa1b1def4bad1075e129753f544567a96df7706db1d7793f881c",
-      "bytes": 38282
+      "sha256": "01c755660fd313105eb77aad15311b179145e280eb35f69c6a5b565aabee13ce",
+      "bytes": 41335
     },
     {
       "path": "go/o11ysql/README.md",
@@ -354,8 +354,8 @@
       "path": "ops/README.md",
       "title": "libo11y RUM ops pack",
       "category": "readme",
-      "sha256": "17d3a4e29a1defee1201589d9f2345378c9753171eadd098155efe83d254268a",
-      "bytes": 20029
+      "sha256": "1d946e16cc608aed0318d9ff0b6a27a20a4c27cffe95c36773649531befb8a88",
+      "bytes": 20127
     },
     {
       "path": "python/README.md",

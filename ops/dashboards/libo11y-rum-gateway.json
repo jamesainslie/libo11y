@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "The o11yrum gateway's own telemetry: requests, rejections, validation, sinks, the derived metric aggregator and symbolication.",
+  "description": "The o11yrum gateway's own telemetry: requests, rejections, validation, sinks, the derived metric aggregator, symbolication and pipeline stage timings.",
   "editable": true,
   "graphTooltip": 1,
   "links": [
@@ -773,6 +773,236 @@
         }
       ],
       "type": "table"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 44
+      },
+      "id": 15,
+      "panels": [],
+      "title": "Pipeline stages",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "The median and 99th percentile of each ingest pipeline stage for one batch: edge (client address and rate limit), read (reading the body off the connection, so a slow client shows here), inflate (gunzip, only for compressed bodies), decode (parsing the OTLP payload), admit (service and app checks, user agent parsing), validate, enrich, symbolicate, export (every sink) and derive (the derived metrics). Inflate and derive appear only when they have work. The app picker does not apply: stage timings carry no app label.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 45
+      },
+      "id": 16,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, o11yrum_stage) (rate(o11yrum_stage_duration_seconds_bucket{job=~\"$gateway\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "p50 {{o11yrum_stage}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, o11yrum_stage) (rate(o11yrum_stage_duration_seconds_bucket{job=~\"$gateway\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "p99 {{o11yrum_stage}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Stage latency",
+      "transformations": [],
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "Each stage's share of the time the gateway spent in the ingest pipeline, across every batch and signal. The stages run one after another, so the shares add up to 1 and the largest is where the time goes. Work between stages, such as the app checks and writing the response, is not counted. The app picker does not apply.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "fillOpacity": 50,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 45
+      },
+      "id": 17,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (o11yrum_stage) (rate(o11yrum_stage_duration_seconds_sum{job=~\"$gateway\"}[$__rate_interval])) / scalar(sum(rate(o11yrum_stage_duration_seconds_sum{job=~\"$gateway\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "{{o11yrum_stage}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Time share by stage",
+      "transformations": [],
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "The median and 99th percentile of one OTLP request body after decompression, by signal. A p99 near the decompressed size cap means clients are about to be refused. The app picker does not apply.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 53
+      },
+      "id": 18,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, o11yrum_signal) (rate(o11yrum_batch_size_bytes_bucket{job=~\"$gateway\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "p50 {{o11yrum_signal}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, o11yrum_signal) (rate(o11yrum_batch_size_bytes_bucket{job=~\"$gateway\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "p99 {{o11yrum_signal}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Batch size",
+      "transformations": [],
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "The 99th percentile of one HTTP request by endpoint, such as /_o11y/v1/logs, measured around the whole handler. It includes reading the body, so a slow client raises it. The app picker does not apply.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 53
+      },
+      "id": 19,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, http_route) (rate(http_server_request_duration_seconds_bucket{job=~\"$gateway\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "{{http_route}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP request p99 by route",
+      "transformations": [],
+      "type": "timeseries"
     }
   ],
   "refresh": "",

@@ -24,7 +24,7 @@ libo11y provides one opinionated setup call per language built purely on OpenTel
 | .NET (C#) (`dotnet`) | core | `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`, `Libo11y.Testing` | `0.1.0` |
 | C (C11) (`c`) | core | `libo11y-c` | `0.2.0` |
 | Zig (`zig`) | core | `libo11y-zig` | `0.1.0` |
-| RUM Ops Pack (Grafana and Prometheus) (`ops`) | ops, rum | `libo11y-ops` | `0.1.1` |
+| RUM Ops Pack (Grafana and Prometheus) (`ops`) | ops, rum | `libo11y-ops` | `0.2.0` |
 <!-- generated:end platforms:table -->
 
 ## RUM data model

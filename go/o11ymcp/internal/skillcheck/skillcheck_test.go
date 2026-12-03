@@ -527,12 +527,14 @@ func isKnownPromLabel(name string) bool {
 		"o11y_rum_view_name",
 		"o11y_rum_vital_rating",
 		"o11yrum_app",
+		"o11yrum_encoding",
 		"o11yrum_metric",
 		"o11yrum_outcome",
 		"o11yrum_reason",
 		"o11yrum_result",
 		"o11yrum_signal",
-		"o11yrum_sink":
+		"o11yrum_sink",
+		"o11yrum_stage":
 		return true
 	}
 	return false

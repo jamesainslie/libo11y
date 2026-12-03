@@ -16,13 +16,13 @@ are in [`CHANGELOG.md`](CHANGELOG.md).
 Install the command:
 
 ```sh
-go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.6.0
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.7.0
 ```
 
 Or run the container image, built for `linux/amd64` and `linux/arm64`:
 
 ```sh
-docker pull ghcr.io/libo11y/o11yrum-gateway:0.6.0
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.7.0
 ```
 
 Each release tags the image `X.Y.Z`. A release without a `-prerelease`
@@ -32,11 +32,11 @@ digest. Every
 image carries build provenance, which you can check before you mirror it:
 
 ```sh
-gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.6.0 --repo libo11y/libo11y
+gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.7.0 --repo libo11y/libo11y
 ```
 
 Use the module as a library with `go get
-github.com/libo11y/libo11y/go/o11yrum@v0.6.0`. It requires
+github.com/libo11y/libo11y/go/o11yrum@v0.7.0`. It requires
 `github.com/libo11y/libo11y/go` v0.5.0 or later.
 
 ## Running the gateway
@@ -140,6 +140,63 @@ upload authentication spends it too. Authenticated uploads do not.
 Clients behind one address, such as an office NAT, share one budget,
 because the gateway keys the limiter on the client address it resolves.
 Raise the limit when many users share an address.
+
+### The gateway's own traces, metrics and profiles
+
+The gateway traces and measures itself so you can see where a request
+spends its time. Its telemetry goes wherever the `OTEL_*` variables send
+it.
+
+- **HTTP server spans and metrics.** Every request except `/healthz` and
+  `/readyz` gets a server span named after its endpoint, such as
+  `POST /_o11y/v1/logs`, plus the standard `http.server.request.duration`
+  and body size metrics. The instrumentation sees an allowlisted copy of
+  each request: its method, path and body, a constant `Host`, and only
+  the trace context headers. So the spans and metrics never carry a
+  client address, a user agent or a caller-chosen `Host`, and a caller
+  cannot add metric series. The gateway itself still sees the request as
+  it arrived. The public listener reads only `traceparent` and
+  `tracestate`. It links a browser's trace rather than joining it, and a
+  browser's `baggage` never enters the gateway's context.
+- **Ingest stage spans.** Each OTLP request gets an `o11yrum.ingest` span.
+  It has one child span per pipeline stage:
+  - `o11yrum.edge` resolves the client and applies the rate limit.
+  - `o11yrum.read` reads the body off the connection, so a slow client
+    shows here.
+  - `o11yrum.inflate` gunzips the body, and runs only for a gzip body.
+  - `o11yrum.decode` parses the OTLP payload.
+  - `o11yrum.admit` checks the batch's service and app, and parses the
+    user agent.
+  - `o11yrum.validate`, `o11yrum.enrich`, `o11yrum.symbolicate` and
+    `o11yrum.export` follow.
+  - `o11yrum.derive` runs only when there is something to derive.
+
+  Each sink export gets an `o11yrum.sink.export` client span. The ingest
+  span carries `o11yrum.app`, `o11yrum.signal`, `o11yrum.outcome` and
+  `o11yrum.reason`. It has an error status when the gateway itself failed:
+  any sink failure, or a 5xx answer. A batch the gateway rejects as the
+  client's fault, such as one that fails to decode, keeps an unset
+  status.
+- **`o11yrum.stage.duration`** (seconds, by `o11yrum.stage` and
+  `o11yrum.signal`) times each stage. Its buckets start at 50µs.
+- **`o11yrum.batch.size`** (bytes, by `o11yrum.signal` and
+  `o11yrum.encoding`) is each request body's size after decompression.
+
+Sample traces under load with the standard variables, for example
+`OTEL_TRACES_SAMPLER=parentbased_traceidratio` and
+`OTEL_TRACES_SAMPLER_ARG=0.1`. The stage metrics count every request
+whatever the sampler keeps.
+
+`telemetry.pprof_listen` serves Go's `net/http/pprof` profiles at
+`/debug/pprof/` on an address of its own, for a profiler such as Grafana
+Pyroscope to scrape. It is empty by default, which serves no profiles.
+While it is set, the gateway samples one in 10 mutex contention events
+for the mutex profile. Profiles expose the process's internals and need no
+credentials. Like `replay.read_listen`, never route the ingress to this
+address, and admit only the profiler to it, for example with a
+NetworkPolicy. The
+gateway refuses a `pprof_listen` that would share a port with `listen`
+or `replay.read_listen`.
 
 ## Derived metrics
 

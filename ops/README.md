@@ -1,6 +1,6 @@
 # libo11y RUM ops pack
 
-The current release is `ops/v0.1.1`. Its GitHub Release, `libo11y-ops v0.1.1`, attaches the pack as `libo11y-ops-v0.1.1.tar.gz` with `SHA256SUMS`. The changes are in [CHANGELOG.md](CHANGELOG.md).
+The current release is `ops/v0.2.0`. Its GitHub Release, `libo11y-ops v0.2.0`, attaches the pack as `libo11y-ops-v0.2.0.tar.gz` with `SHA256SUMS`. The changes are in [CHANGELOG.md](CHANGELOG.md).
 
 The ops pack is a generic Grafana and Prometheus pack for libo11y RUM. It holds dashboards for the metrics the `o11yrum-gateway` derives, error and frustration views, a session explorer over Tempo and Loki, a dashboard for the gateway's own telemetry, and Prometheus recording and alert rules.
 
@@ -20,7 +20,7 @@ The pack covers RUM. Dashboards for core services (RED by route and RPC, depende
 
 - **Grafana import.** Import each file in `dashboards/` (Dashboards, New, Import), and pick your Prometheus, Loki and Tempo datasources in the variables at the top.
 - **Grafana provisioning.** Point a file dashboard provider at a directory holding `dashboards/*.json`, and load the rule files in `alerts/*.rules.yaml` through Prometheus's `rule_files`.
-- **Kubernetes.** Apply the kustomization, which needs the Prometheus Operator and Grafana's dashboard sidecar (see [Kubernetes](#kubernetes)). Use the unpacked release archive or the remote base `https://github.com/libo11y/libo11y//ops?ref=ops/v0.1.1`.
+- **Kubernetes.** Apply the kustomization, which needs the Prometheus Operator and Grafana's dashboard sidecar (see [Kubernetes](#kubernetes)). Use the unpacked release archive or the remote base `https://github.com/libo11y/libo11y//ops?ref=ops/v0.2.0`.
 
 To check a downloaded archive, run `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS`) next to it.
 
@@ -34,7 +34,7 @@ The generated dashboards are in `dashboards/`. Each is plain Grafana JSON for Gr
 | libo11y RUM: web vitals | `libo11y-rum-vitals` | LCP, INP, CLS, FCP and TTFB at the 75th percentile over time and by view, device class, browser and country. |
 | libo11y RUM: errors and frustration | `libo11y-rum-errors` | Error and frustration rates from the derived metrics, and from Loki the error inbox, the most frustrated elements and the sessions behind them. |
 | libo11y RUM: session explorer | `libo11y-rum-session-explorer` | One session rebuilt from its Loki events and Tempo traces by `session.id`, and one of its views by `o11y.rum.view.id`. |
-| libo11y RUM: gateway | `libo11y-rum-gateway` | The gateway's own telemetry: requests by outcome and signal, rejections and dropped records by reason, attributes the policy removed, sink latency and outcomes, the derived metric aggregator, symbolicated frames and source map uploads. |
+| libo11y RUM: gateway | `libo11y-rum-gateway` | The gateway's own telemetry: requests by outcome and signal, rejections and dropped records by reason, attributes the policy removed, sink latency and outcomes, the derived metric aggregator, symbolicated frames, source map uploads, and a Pipeline stages row with stage latency, time share by stage, batch size and HTTP p99 by route. |
 
 The session explorer is a dashboard, not an app. It shows one session at a time, by the `session.id` you paste or follow from the errors dashboard, and it cannot list sessions. Its events come from Loki, so they exist only for sessions the sampler kept. Its traces come from Tempo, and a fetch span's backend children share its trace, so backend spans come with them. "Select this view" on a row of 'Views in this session' fills `view_id` and shows that view's spans and events.
 
@@ -147,7 +147,7 @@ Prometheus has failed to scrape a gateway for 5 minutes. The alert sees only gat
 `thresholds.yaml` holds every threshold, minimum traffic and the gateway selector the rules use. The vital bounds default to the specification's rating table. To use your own values, copy the file, change it, and generate the pack:
 
 ```sh
-go run github.com/libo11y/libo11y/ops/cmd/opsgen@ops/v0.1.1 -thresholds my-thresholds.yaml -out my-pack/
+go run github.com/libo11y/libo11y/ops/cmd/opsgen@ops/v0.2.0 -thresholds my-thresholds.yaml -out my-pack/
 ```
 
 `min_views_per_hour` sets two gates: the vital alerts need that many samples of the vital an hour, and the error rate alert needs a quarter of it in views over 15 minutes, never less than one view. `opsgen` parses every rule it generates and refuses thresholds that produce PromQL Prometheus would not load.
@@ -169,7 +169,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: monitoring
 resources:
-  - https://github.com/libo11y/libo11y//ops?ref=ops/v0.1.1
+  - https://github.com/libo11y/libo11y//ops?ref=ops/v0.2.0
 labels:
   - pairs:
       release: kube-prometheus-stack

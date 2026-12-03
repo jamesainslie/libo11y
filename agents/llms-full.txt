@@ -202,8 +202,8 @@ forwards it to your collector. It also stores session replay from
 on request. Install the command or pull the image:
 
 ```sh
-go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.6.0
-docker pull ghcr.io/libo11y/o11yrum-gateway:0.6.0
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.7.0
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.7.0
 ```
 
 [`go/o11yrum/README.md`](go/o11yrum/README.md) covers configuration and
@@ -943,7 +943,7 @@ Each language and product versions independently using path-prefixed semver tags
 |---|---|---|---|
 | `spec` | `spec/v1.4.0` | `1.4.0` | released |
 | `go` | `go/v0.6.0` | `1.4.0` | released |
-| `go/o11yrum` | `go/o11yrum/v0.6.0` | `1.4.0` | released |
+| `go/o11yrum` | `go/o11yrum/v0.7.0` | `1.4.0` | released |
 | `ts` | `ts/v0.4.0` | `1.3.0` | released |
 | `rust` | `rust/v0.1.0` | `1.2.0` | released |
 | `python` | `python/v0.1.0` | `1.2.0` | released |
@@ -952,7 +952,7 @@ Each language and product versions independently using path-prefixed semver tags
 | `ruby` | `ruby/v0.2.0` | `1.3.0` | released |
 | `dotnet` | `dotnet/v0.1.0` | `1.3.0` | released |
 | `java` | `java/v0.1.0` | `1.3.0` | released |
-| `ops` | `ops/v0.1.1` | `1.3.0` | released |
+| `ops` | `ops/v0.2.0` | `1.3.0` | released |
 <!-- generated:end releases:table -->
 
 ## Tag routes and published artifacts
@@ -1026,7 +1026,7 @@ Each language and product versions independently using path-prefixed semver tags
 | .NET (C#) (`dotnet`) | core | `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`, `Libo11y.Testing` | `0.1.0` |
 | C (C11) (`c`) | core | `libo11y-c` | `0.2.0` |
 | Zig (`zig`) | core | `libo11y-zig` | `0.1.0` |
-| RUM Ops Pack (Grafana and Prometheus) (`ops`) | ops, rum | `libo11y-ops` | `0.1.1` |
+| RUM Ops Pack (Grafana and Prometheus) (`ops`) | ops, rum | `libo11y-ops` | `0.2.0` |
 <!-- generated:end platforms:table -->
 
 ## Workspace wiring
@@ -1182,7 +1182,7 @@ libo11y provides one opinionated setup call per language built purely on OpenTel
 | .NET (C#) (`dotnet`) | core | `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`, `Libo11y.Testing` | `0.1.0` |
 | C (C11) (`c`) | core | `libo11y-c` | `0.2.0` |
 | Zig (`zig`) | core | `libo11y-zig` | `0.1.0` |
-| RUM Ops Pack (Grafana and Prometheus) (`ops`) | ops, rum | `libo11y-ops` | `0.1.1` |
+| RUM Ops Pack (Grafana and Prometheus) (`ops`) | ops, rum | `libo11y-ops` | `0.2.0` |
 <!-- generated:end platforms:table -->
 
 ## RUM data model
@@ -2343,10 +2343,12 @@ Every Prometheus metric below is verified against `ops/internal/catalog/testdata
 | `o11y_rum_vital_ttfb_seconds` | `histogram` | `geo_country_iso_code`, `o11y_rum_browser_family`, `o11y_rum_connection_effective`, `o11y_rum_device_class`, `o11y_rum_view_name`, `o11y_rum_vital_rating`, `service_name` |
 | `o11yrum_aggregator_series` | `gauge` | `o11yrum_metric` |
 | `o11yrum_attributes_removed_total` | `counter` | `o11yrum_app`, `o11yrum_signal` |
+| `o11yrum_batch_size_bytes` | `histogram` | `o11yrum_encoding`, `o11yrum_signal` |
 | `o11yrum_batches_total` | `counter` | `o11yrum_app`, `o11yrum_outcome`, `o11yrum_reason`, `o11yrum_signal` |
 | `o11yrum_records_dropped_total` | `counter` | `o11yrum_app`, `o11yrum_reason`, `o11yrum_signal` |
 | `o11yrum_sink_duration_seconds` | `histogram` | `o11yrum_outcome`, `o11yrum_sink` |
 | `o11yrum_sourcemaps_uploads_total` | `counter` | `o11yrum_app`, `o11yrum_outcome` |
+| `o11yrum_stage_duration_seconds` | `histogram` | `o11yrum_signal`, `o11yrum_stage` |
 | `o11yrum_symbolication_frames_total` | `counter` | `o11yrum_app`, `o11yrum_result` |
 <!-- generated:end ops:exported-metrics -->
 
@@ -7879,13 +7881,13 @@ are in [`CHANGELOG.md`](CHANGELOG.md).
 Install the command:
 
 ```sh
-go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.6.0
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.7.0
 ```
 
 Or run the container image, built for `linux/amd64` and `linux/arm64`:
 
 ```sh
-docker pull ghcr.io/libo11y/o11yrum-gateway:0.6.0
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.7.0
 ```
 
 Each release tags the image `X.Y.Z`. A release without a `-prerelease`
@@ -7895,11 +7897,11 @@ digest. Every
 image carries build provenance, which you can check before you mirror it:
 
 ```sh
-gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.6.0 --repo libo11y/libo11y
+gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.7.0 --repo libo11y/libo11y
 ```
 
 Use the module as a library with `go get
-github.com/libo11y/libo11y/go/o11yrum@v0.6.0`. It requires
+github.com/libo11y/libo11y/go/o11yrum@v0.7.0`. It requires
 `github.com/libo11y/libo11y/go` v0.5.0 or later.
 
 ## Running the gateway
@@ -8003,6 +8005,63 @@ upload authentication spends it too. Authenticated uploads do not.
 Clients behind one address, such as an office NAT, share one budget,
 because the gateway keys the limiter on the client address it resolves.
 Raise the limit when many users share an address.
+
+### The gateway's own traces, metrics and profiles
+
+The gateway traces and measures itself so you can see where a request
+spends its time. Its telemetry goes wherever the `OTEL_*` variables send
+it.
+
+- **HTTP server spans and metrics.** Every request except `/healthz` and
+  `/readyz` gets a server span named after its endpoint, such as
+  `POST /_o11y/v1/logs`, plus the standard `http.server.request.duration`
+  and body size metrics. The instrumentation sees an allowlisted copy of
+  each request: its method, path and body, a constant `Host`, and only
+  the trace context headers. So the spans and metrics never carry a
+  client address, a user agent or a caller-chosen `Host`, and a caller
+  cannot add metric series. The gateway itself still sees the request as
+  it arrived. The public listener reads only `traceparent` and
+  `tracestate`. It links a browser's trace rather than joining it, and a
+  browser's `baggage` never enters the gateway's context.
+- **Ingest stage spans.** Each OTLP request gets an `o11yrum.ingest` span.
+  It has one child span per pipeline stage:
+  - `o11yrum.edge` resolves the client and applies the rate limit.
+  - `o11yrum.read` reads the body off the connection, so a slow client
+    shows here.
+  - `o11yrum.inflate` gunzips the body, and runs only for a gzip body.
+  - `o11yrum.decode` parses the OTLP payload.
+  - `o11yrum.admit` checks the batch's service and app, and parses the
+    user agent.
+  - `o11yrum.validate`, `o11yrum.enrich`, `o11yrum.symbolicate` and
+    `o11yrum.export` follow.
+  - `o11yrum.derive` runs only when there is something to derive.
+
+  Each sink export gets an `o11yrum.sink.export` client span. The ingest
+  span carries `o11yrum.app`, `o11yrum.signal`, `o11yrum.outcome` and
+  `o11yrum.reason`. It has an error status when the gateway itself failed:
+  any sink failure, or a 5xx answer. A batch the gateway rejects as the
+  client's fault, such as one that fails to decode, keeps an unset
+  status.
+- **`o11yrum.stage.duration`** (seconds, by `o11yrum.stage` and
+  `o11yrum.signal`) times each stage. Its buckets start at 50µs.
+- **`o11yrum.batch.size`** (bytes, by `o11yrum.signal` and
+  `o11yrum.encoding`) is each request body's size after decompression.
+
+Sample traces under load with the standard variables, for example
+`OTEL_TRACES_SAMPLER=parentbased_traceidratio` and
+`OTEL_TRACES_SAMPLER_ARG=0.1`. The stage metrics count every request
+whatever the sampler keeps.
+
+`telemetry.pprof_listen` serves Go's `net/http/pprof` profiles at
+`/debug/pprof/` on an address of its own, for a profiler such as Grafana
+Pyroscope to scrape. It is empty by default, which serves no profiles.
+While it is set, the gateway samples one in 10 mutex contention events
+for the mutex profile. Profiles expose the process's internals and need no
+credentials. Like `replay.read_listen`, never route the ingress to this
+address, and admit only the profiler to it, for example with a
+NetworkPolicy. The
+gateway refuses a `pprof_listen` that would share a port with `listen`
+or `replay.read_listen`.
 
 ## Derived metrics
 
@@ -9421,7 +9480,7 @@ release steps.
 
 # libo11y RUM ops pack
 
-The current release is `ops/v0.1.1`. Its GitHub Release, `libo11y-ops v0.1.1`, attaches the pack as `libo11y-ops-v0.1.1.tar.gz` with `SHA256SUMS`. The changes are in [CHANGELOG.md](CHANGELOG.md).
+The current release is `ops/v0.2.0`. Its GitHub Release, `libo11y-ops v0.2.0`, attaches the pack as `libo11y-ops-v0.2.0.tar.gz` with `SHA256SUMS`. The changes are in [CHANGELOG.md](CHANGELOG.md).
 
 The ops pack is a generic Grafana and Prometheus pack for libo11y RUM. It holds dashboards for the metrics the `o11yrum-gateway` derives, error and frustration views, a session explorer over Tempo and Loki, a dashboard for the gateway's own telemetry, and Prometheus recording and alert rules.
 
@@ -9441,7 +9500,7 @@ The pack covers RUM. Dashboards for core services (RED by route and RPC, depende
 
 - **Grafana import.** Import each file in `dashboards/` (Dashboards, New, Import), and pick your Prometheus, Loki and Tempo datasources in the variables at the top.
 - **Grafana provisioning.** Point a file dashboard provider at a directory holding `dashboards/*.json`, and load the rule files in `alerts/*.rules.yaml` through Prometheus's `rule_files`.
-- **Kubernetes.** Apply the kustomization, which needs the Prometheus Operator and Grafana's dashboard sidecar (see [Kubernetes](#kubernetes)). Use the unpacked release archive or the remote base `https://github.com/libo11y/libo11y//ops?ref=ops/v0.1.1`.
+- **Kubernetes.** Apply the kustomization, which needs the Prometheus Operator and Grafana's dashboard sidecar (see [Kubernetes](#kubernetes)). Use the unpacked release archive or the remote base `https://github.com/libo11y/libo11y//ops?ref=ops/v0.2.0`.
 
 To check a downloaded archive, run `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS`) next to it.
 
@@ -9455,7 +9514,7 @@ The generated dashboards are in `dashboards/`. Each is plain Grafana JSON for Gr
 | libo11y RUM: web vitals | `libo11y-rum-vitals` | LCP, INP, CLS, FCP and TTFB at the 75th percentile over time and by view, device class, browser and country. |
 | libo11y RUM: errors and frustration | `libo11y-rum-errors` | Error and frustration rates from the derived metrics, and from Loki the error inbox, the most frustrated elements and the sessions behind them. |
 | libo11y RUM: session explorer | `libo11y-rum-session-explorer` | One session rebuilt from its Loki events and Tempo traces by `session.id`, and one of its views by `o11y.rum.view.id`. |
-| libo11y RUM: gateway | `libo11y-rum-gateway` | The gateway's own telemetry: requests by outcome and signal, rejections and dropped records by reason, attributes the policy removed, sink latency and outcomes, the derived metric aggregator, symbolicated frames and source map uploads. |
+| libo11y RUM: gateway | `libo11y-rum-gateway` | The gateway's own telemetry: requests by outcome and signal, rejections and dropped records by reason, attributes the policy removed, sink latency and outcomes, the derived metric aggregator, symbolicated frames, source map uploads, and a Pipeline stages row with stage latency, time share by stage, batch size and HTTP p99 by route. |
 
 The session explorer is a dashboard, not an app. It shows one session at a time, by the `session.id` you paste or follow from the errors dashboard, and it cannot list sessions. Its events come from Loki, so they exist only for sessions the sampler kept. Its traces come from Tempo, and a fetch span's backend children share its trace, so backend spans come with them. "Select this view" on a row of 'Views in this session' fills `view_id` and shows that view's spans and events.
 
@@ -9568,7 +9627,7 @@ Prometheus has failed to scrape a gateway for 5 minutes. The alert sees only gat
 `thresholds.yaml` holds every threshold, minimum traffic and the gateway selector the rules use. The vital bounds default to the specification's rating table. To use your own values, copy the file, change it, and generate the pack:
 
 ```sh
-go run github.com/libo11y/libo11y/ops/cmd/opsgen@ops/v0.1.1 -thresholds my-thresholds.yaml -out my-pack/
+go run github.com/libo11y/libo11y/ops/cmd/opsgen@ops/v0.2.0 -thresholds my-thresholds.yaml -out my-pack/
 ```
 
 `min_views_per_hour` sets two gates: the vital alerts need that many samples of the vital an hour, and the error rate alert needs a quarter of it in views over 15 minutes, never less than one view. `opsgen` parses every rule it generates and refuses thresholds that produce PromQL Prometheus would not load.
@@ -9590,7 +9649,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: monitoring
 resources:
-  - https://github.com/libo11y/libo11y//ops?ref=ops/v0.1.1
+  - https://github.com/libo11y/libo11y//ops?ref=ops/v0.2.0
 labels:
   - pairs:
       release: kube-prometheus-stack

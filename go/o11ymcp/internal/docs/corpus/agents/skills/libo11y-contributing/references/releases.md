@@ -9,7 +9,7 @@ Each language and product versions independently using path-prefixed semver tags
 |---|---|---|---|
 | `spec` | `spec/v1.4.0` | `1.4.0` | released |
 | `go` | `go/v0.6.0` | `1.4.0` | released |
-| `go/o11yrum` | `go/o11yrum/v0.6.0` | `1.4.0` | released |
+| `go/o11yrum` | `go/o11yrum/v0.7.0` | `1.4.0` | released |
 | `ts` | `ts/v0.4.0` | `1.3.0` | released |
 | `rust` | `rust/v0.1.0` | `1.2.0` | released |
 | `python` | `python/v0.1.0` | `1.2.0` | released |
@@ -18,7 +18,7 @@ Each language and product versions independently using path-prefixed semver tags
 | `ruby` | `ruby/v0.2.0` | `1.3.0` | released |
 | `dotnet` | `dotnet/v0.1.0` | `1.3.0` | released |
 | `java` | `java/v0.1.0` | `1.3.0` | released |
-| `ops` | `ops/v0.1.1` | `1.3.0` | released |
+| `ops` | `ops/v0.2.0` | `1.3.0` | released |
 <!-- generated:end releases:table -->
 
 ## Tag routes and published artifacts

@@ -8,6 +8,32 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
+### Added
+
+- The command wraps its listeners with `o11yhttp`. Every request except
+  the probes gets a server span named after its endpoint and the standard
+  HTTP server metrics. The instrumentation sees an allowlisted copy of the
+  request (method, path, body, a constant `Host` and the trace context
+  headers), so no client address, user agent or caller-chosen `Host`
+  reaches the gateway's telemetry. The public listener links a browser's
+  `traceparent` rather than adopting it, and ignores `baggage`.
+- Each OTLP request gets an `o11yrum.ingest` span with a child span per
+  pipeline stage (`edge`, `read`, `inflate`, `decode`, `admit`,
+  `validate`, `enrich`, `symbolicate`, `export` and `derive`), and an
+  `o11yrum.sink.export` span per sink. `inflate` runs only for a gzip
+  body and `derive` only when there is something to derive. Any sink
+  failure sets an error status on the ingest span.
+- `o11yrum.stage.duration` times each stage by `o11yrum.stage` and
+  `o11yrum.signal`, with buckets from 50µs to 2.5s.
+- `o11yrum.batch.size` records each request body's size after
+  decompression, by `o11yrum.signal` and `o11yrum.encoding`.
+- `telemetry.pprof_listen` serves `net/http/pprof` profiles on an address
+  of its own, off by default, and turns on mutex profiling while set. The
+  gateway refuses an address that shares a port with `listen` or
+  `replay.read_listen`.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added
@@ -357,7 +383,8 @@ v0.4.0 or later.
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.6.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.7.0...HEAD
+[0.7.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.6.0...go/o11yrum/v0.7.0
 [0.6.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.2...go/o11yrum/v0.6.0
 [0.5.2]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.1...go/o11yrum/v0.5.2
 [0.5.1]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.0...go/o11yrum/v0.5.1

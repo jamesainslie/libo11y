@@ -21,6 +21,7 @@ import (
 // is set.
 type decoded struct {
 	json    bool // the request was OTLP/JSON, so the response is too
+	size    int  // bytes of the body after decompression
 	traces  ptrace.Traces
 	logs    plog.Logs
 	metrics pmetric.Metrics
@@ -36,25 +37,40 @@ var (
 
 // decodeBody reads one OTLP/HTTP request body. The compressed cap is
 // enforced while reading, and the decompressed cap while inflating, so a
-// gzip bomb stops at maxInflated bytes.
+// gzip bomb stops at maxInflated bytes. The ingest path runs its steps one
+// by one, to time each.
 func decodeBody(sig Signal, contentType, encoding string, body io.Reader, maxBody, maxInflated int64) (decoded, error) {
-	mt, _, err := mime.ParseMediaType(contentType)
+	isJSON, err := otlpContentType(contentType)
 	if err != nil {
-		return decoded{}, errContentType
-	}
-	var isJSON bool
-	switch mt {
-	case "application/json":
-		isJSON = true
-	case "application/x-protobuf", "application/protobuf":
-	default:
-		return decoded{}, errContentType
+		return decoded{}, err
 	}
 	raw, err := readCapped(body, encoding, maxBody, maxInflated)
 	if err != nil {
 		return decoded{}, err
 	}
-	d := decoded{json: isJSON}
+	return unmarshalBatch(sig, isJSON, raw)
+}
+
+// otlpContentType reports whether an OTLP/HTTP Content-Type is JSON, or
+// errContentType when it is neither JSON nor protobuf.
+func otlpContentType(contentType string) (isJSON bool, err error) {
+	mt, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false, errContentType
+	}
+	switch mt {
+	case "application/json":
+		return true, nil
+	case "application/x-protobuf", "application/protobuf":
+		return false, nil
+	}
+	return false, errContentType
+}
+
+// unmarshalBatch decodes an inflated OTLP request body of signal sig.
+func unmarshalBatch(sig Signal, isJSON bool, raw []byte) (decoded, error) {
+	d := decoded{json: isJSON, size: len(raw)}
+	var err error
 	switch sig {
 	case SignalTraces:
 		req := ptraceotlp.NewExportRequest()
