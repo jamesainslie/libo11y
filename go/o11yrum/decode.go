@@ -2,7 +2,6 @@ package o11yrum
 
 import (
 	"bytes"
-	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -97,16 +96,25 @@ func unmarshalBatch(sig Signal, isJSON bool, raw []byte) (decoded, error) {
 // body as sent may hold at most maxBody bytes, and at most maxInflated
 // once inflated, so a gzip bomb stops at maxInflated bytes.
 func readCapped(body io.Reader, encoding string, maxBody, maxInflated int64) ([]byte, error) {
-	raw, inflate, err := readRaw(body, encoding, maxBody)
+	raw, inflate, err := readRaw(body, encoding, maxBody, -1)
 	if err != nil {
 		return nil, err
 	}
 	return inflateCapped(raw, inflate, maxInflated)
 }
 
+// maxBodyPresize bounds how much readRaw reserves from a declared
+// Content-Length before any body arrives. The client declares it, so a
+// larger body grows the buffer as its bytes actually arrive.
+const maxBodyPresize = 64 << 10
+
 // readRaw reads a request body as sent, at most maxBody bytes, and
-// reports whether its encoding is gzip.
-func readRaw(body io.Reader, encoding string, maxBody int64) ([]byte, bool, error) {
+// reports whether its encoding is gzip. sizeHint is the declared length
+// (Content-Length, or -1 when unknown). A declared length over maxBody is
+// refused before reading. Otherwise the buffer starts at the declared
+// length, up to maxBodyPresize, so a beacon is read without regrowing and
+// a client that declares much and sends little reserves little.
+func readRaw(body io.Reader, encoding string, maxBody, sizeHint int64) ([]byte, bool, error) {
 	var inflate bool
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "", "identity":
@@ -115,14 +123,22 @@ func readRaw(body io.Reader, encoding string, maxBody int64) ([]byte, bool, erro
 	default:
 		return nil, false, errEncoding
 	}
-	raw, err := io.ReadAll(io.LimitReader(body, maxBody+1))
-	if err != nil {
-		return nil, false, fmt.Errorf("%w: %w", errDecode, err)
-	}
-	if int64(len(raw)) > maxBody {
+	if sizeHint > maxBody {
 		return nil, false, errTooLarge
 	}
-	return raw, inflate, nil
+	var buf bytes.Buffer
+	if sizeHint > 0 {
+		// ReadFrom keeps bytes.MinRead free before each read, so the hint
+		// plus that much reads the body and its EOF without a regrow.
+		buf.Grow(int(min(sizeHint, maxBodyPresize)) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(body, maxBody+1)); err != nil {
+		return nil, false, fmt.Errorf("%w: %w", errDecode, err)
+	}
+	if int64(buf.Len()) > maxBody {
+		return nil, false, errTooLarge
+	}
+	return buf.Bytes(), inflate, nil
 }
 
 // inflateCapped gunzips raw when inflate is set, refusing more than
@@ -135,22 +151,6 @@ func inflateCapped(raw []byte, inflate bool, maxInflated int64) ([]byte, error) 
 		return nil, errDecompressedTooLarge
 	}
 	return raw, nil
-}
-
-// gunzip inflates raw, refusing more than maxInflated bytes of output.
-func gunzip(raw []byte, maxInflated int64) ([]byte, error) {
-	zr, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errDecode, err)
-	}
-	inflated, err := io.ReadAll(io.LimitReader(zr, maxInflated+1))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errDecode, err)
-	}
-	if int64(len(inflated)) > maxInflated {
-		return nil, errDecompressedTooLarge
-	}
-	return inflated, nil
 }
 
 func unmarshal(fromJSON, fromProto func([]byte) error, isJSON bool, raw []byte) error {

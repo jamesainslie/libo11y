@@ -8,6 +8,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The OTLP sink compresses batches with pooled gzip writers at
+  `BestSpeed`, using `github.com/klauspost/compress/gzip`, the same
+  format several times faster. A fresh writer per export allocated about
+  800 KiB, and compressing a batch cost more than ingesting it. Stored
+  replay segments keep the default compression level, from the same kind
+  of pool.
+- Compressed request bodies, collector responses and replay uploads
+  inflate through pooled gzip readers, into a buffer sized from the gzip
+  trailer. The trailer is the client's, so the size is bounded by the cap
+  and by what the body could honestly inflate to.
+- OTLP and replay bodies are read into a buffer sized from
+  `Content-Length`, up to 64 KiB, so a beacon is read without regrowing
+  and a client that declares much and sends little reserves little. A
+  declared `Content-Length` over the body cap is refused with 413 before
+  the body is read.
+- Gzip headers written by the sink and the replay store carry no
+  modification time, as before.
+
 ## [0.7.0] - 2026-12-03
 
 ### Added

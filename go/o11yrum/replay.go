@@ -99,7 +99,7 @@ func (h *Handler) serveReplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc := h.cfg.Replay
-	raw, inflate, err := readRaw(r.Body, r.Header.Get("Content-Encoding"), rc.MaxBodyBytes)
+	raw, inflate, err := readRaw(r.Body, r.Header.Get("Content-Encoding"), rc.MaxBodyBytes, r.ContentLength)
 	if err != nil {
 		refuse(a.origins, decodeRejection(err))
 		return
