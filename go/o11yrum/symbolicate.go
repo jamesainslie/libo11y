@@ -23,17 +23,23 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/libo11y/libo11y/go/o11yrum/internal/dsym"
 	"github.com/libo11y/libo11y/go/o11yrum/internal/sourcemap"
 	"github.com/libo11y/libo11y/go/o11yrum/internal/stacktrace"
 )
 
-// SymbolicationConfig bounds the source map cache and the work done per
-// stack.
+// SymbolicationConfig bounds the cache of source maps and dSYM symbol
+// indexes, and the work done per stack. Maps and indexes share the cache
+// and its limits.
 type SymbolicationConfig struct {
-	// CacheMaps caps the parsed maps held in memory. Default 64.
+	// CacheMaps caps the parsed maps and symbol indexes held in memory.
+	// Default 64.
 	CacheMaps int `yaml:"cache_maps"`
-	// CacheBytes caps the memory parsed maps may hold. Default 268435456
-	// (256 MiB). A map larger than this is used but not kept.
+	// CacheBytes caps the memory parsed maps and symbol indexes may hold.
+	// Default 268435456 (256 MiB). A source map larger than this is used
+	// but not kept, so it is read again for each batch that needs it. A
+	// symbol index larger than this is refused at upload, and one stored
+	// earlier is not used.
 	CacheBytes int64 `yaml:"cache_bytes"`
 	// CacheTTL is how long a parsed map is used before the store is read
 	// again. Default 10m. It bounds how long a gateway replica that did
@@ -112,20 +118,27 @@ type symbolicator struct {
 	maxFrames   int
 	maxValueLen int
 	batchBudget time.Duration
+	// native is the set of namespaces whose dSYMs are read; nil reads
+	// every namespace's.
+	native map[string]bool
 }
 
 // symbolicatorDeps are what a symbolicator needs besides its store and
 // configuration. Zero fields take a working default.
 type symbolicatorDeps struct {
+	// native is the set of namespaces whose dSYMs are read; nil reads
+	// every namespace's.
+	native map[string]bool
 	// maxValueLen caps a rewritten stack, as the attribute policy caps
 	// every string value. Zero leaves it uncapped.
 	maxValueLen int
-	// maxMapBytes caps an object read from the store. Zero leaves it
-	// uncapped.
-	maxMapBytes int64
-	tel         *telemetry
-	log         *slog.Logger
-	now         func() time.Time
+	// maxMapBytes caps a source map read from the store, and
+	// maxIndexBytes a symbol index. Zero leaves it uncapped.
+	maxMapBytes   int64
+	maxIndexBytes int64
+	tel           *telemetry
+	log           *slog.Logger
+	now           func() time.Time
 }
 
 // newSymbolicator reads maps from store.
@@ -137,6 +150,7 @@ func newSymbolicator(store ObjectStore, cfg SymbolicationConfig, d symbolicatorD
 		d.now = time.Now
 	}
 	c := newMapCache(store, cfg, d.maxMapBytes, d.now)
+	c.maxIndexBytes = d.maxIndexBytes
 	c.log = d.log
 	return &symbolicator{
 		cache:       c,
@@ -144,6 +158,7 @@ func newSymbolicator(store ObjectStore, cfg SymbolicationConfig, d symbolicatorD
 		maxFrames:   cfg.MaxFrames,
 		maxValueLen: d.maxValueLen,
 		batchBudget: defaultBatchBudget,
+		native:      d.native,
 	}
 }
 
@@ -151,6 +166,9 @@ func newSymbolicator(store ObjectStore, cfg SymbolicationConfig, d symbolicatorD
 type loadBudget struct {
 	loads    int
 	deadline time.Time
+	// indexes remembers each symbol index key's result for the batch, so
+	// native frames read each binary's index at most once.
+	indexes map[string]indexLoad
 }
 
 func (s *symbolicator) newBudget() *loadBudget {
@@ -163,12 +181,15 @@ func (s *symbolicator) newBudget() *loadBudget {
 // here is an actual store read, including repeated reads of a map too large
 // to stay in the cache.
 func (b *loadBudget) allow() bool {
-	if b.loads >= maxLoadsPerBatch || !time.Now().Before(b.deadline) {
+	if b.loads >= maxLoadsPerBatch || b.expired() {
 		return false
 	}
 	b.loads++
 	return true
 }
+
+// expired reports whether the batch's deadline has passed.
+func (b *loadBudget) expired() bool { return !time.Now().Before(b.deadline) }
 
 // invalidate forgets what the cache holds for key, so a new upload is
 // read on the next lookup.
@@ -275,8 +296,18 @@ func (s *symbolicator) record(ctx context.Context, app string, tally frameTally)
 // resolve symbolicates the exception.stacktrace in attrs, when there is
 // one, and sets o11y.rum.error.fingerprint. The stack is rewritten only
 // when at least one frame resolved, so an unresolved stack keeps its
-// original shape.
+// original shape. A record carrying o11y.rum.error.binary_images has a
+// native stack, resolved through uploaded dSYMs whatever its
+// service.version; any other has a JavaScript stack.
 func (s *symbolicator) resolve(ctx context.Context, rel release, attrs pcommon.Map, tally frameTally, budget *loadBudget) {
+	if images, ok := attrs.Get(keyErrorBinaryImages); ok && images.Type() == pcommon.ValueTypeStr {
+		ns := rel.namespace
+		if s.native != nil && !s.native[ns] {
+			ns = "" // the app has no dSYMs: frames are skipped, the fingerprint still set
+		}
+		s.resolveNative(ctx, ns, attrs, images.Str(), tally, budget)
+		return
+	}
 	var frames []stacktrace.Frame
 	if v, ok := attrs.Get(keyExcStacktrace); ok && v.Type() == pcommon.ValueTypeStr {
 		tr := stacktrace.Parse(v.Str(), s.maxFrames)
@@ -453,9 +484,10 @@ func fingerprint(excType, message string, frames []stacktrace.Frame) string {
 // from clients, so without a bound a client could grow the set forever.
 func maxNegativeEntries(cacheMaps int) int { return max(1024, 16*cacheMaps) }
 
-// mapCache holds parsed maps in a least recently used list bounded by
-// count and bytes, and remembers missing or broken maps for a while.
-// Concurrent loads of one key share one store read.
+// mapCache holds parsed source maps and symbol indexes in one least
+// recently used list bounded by count and bytes, and remembers missing or
+// broken ones for a while. A key under dsyms/ holds a symbol index; any
+// other a source map. Concurrent loads of one key share one store read.
 type mapCache struct {
 	store    ObjectStore
 	now      func() time.Time
@@ -464,19 +496,25 @@ type mapCache struct {
 	maxN     int
 	maxB     int64
 	maxNeg   int
-	maxBytes int64        // of one object; 0 for no cap
-	log      *slog.Logger // nil discards store errors
+	maxBytes int64 // of one source map; 0 for no cap
+	// maxIndexBytes caps one symbol index; 0 for no cap.
+	maxIndexBytes int64
+	log           *slog.Logger // nil discards store errors
 	// lastLogged is when a store error was last logged, in Unix
 	// nanoseconds, so a failing store logs once a minute.
 	lastLogged atomic.Int64
 
-	mu        sync.Mutex
-	lru       *list.List // of *cacheEntry, most recent first
-	entries   map[string]*list.Element
-	bytes     int64
-	missing   map[string]negativeEntry
-	negLRU    *list.List // of string keys, oldest last
-	loads     singleflight.Group
+	mu      sync.Mutex
+	lru     *list.List // of *cacheEntry, most recent first
+	entries map[string]*list.Element
+	bytes   int64
+	missing map[string]negativeEntry
+	negLRU  *list.List // of string keys, oldest last
+	loads   singleflight.Group
+	// indexSlot holds a token while a symbol index is read and decoded:
+	// one at a time across the gateway, so the index outside the cache's
+	// byte budget is at most the one being loaded.
+	indexSlot chan struct{}
 	inFlight  map[string]*flightState
 	onRelease func(key string) // test hook called after an active flight entry is removed
 }
@@ -489,9 +527,16 @@ type flightState struct {
 	refs int
 }
 
+// cachedObject is a parsed object the cache holds: a source map or a
+// symbol index.
+type cachedObject interface {
+	// Size estimates the memory the object holds.
+	Size() int64
+}
+
 type cacheEntry struct {
 	key   string
-	m     *sourcemap.Map
+	val   cachedObject
 	size  int64
 	until time.Time
 }
@@ -502,8 +547,19 @@ type negativeEntry struct {
 	elem   *list.Element
 }
 
-// errBrokenMap is returned for a key remembered as unreadable or invalid.
-var errBrokenMap = errors.New("o11yrum: source map unreadable or invalid")
+// errBrokenMap and errBrokenIndex are returned for a key remembered as
+// unreadable or invalid.
+var (
+	errBrokenMap   = errors.New("o11yrum: source map unreadable or invalid")
+	errBrokenIndex = errors.New("o11yrum: symbol index unreadable or invalid")
+	// errIndexBusy is returned, and not remembered, when another symbol
+	// index is being loaded.
+	errIndexBusy = errors.New("o11yrum: another symbol index is loading")
+)
+
+// isIndexKey reports whether key names a dSYM symbol index rather than a
+// source map.
+func isIndexKey(key string) bool { return strings.HasPrefix(key, dsymRoot) }
 
 // storeErrorLogInterval spaces the warnings a failing store logs.
 const storeErrorLogInterval = time.Minute
@@ -512,36 +568,52 @@ const storeErrorLogInterval = time.Minute
 // it uncapped.
 func newMapCache(store ObjectStore, cfg SymbolicationConfig, maxBytes int64, now func() time.Time) *mapCache {
 	return &mapCache{
-		store:    store,
-		now:      now,
-		ttl:      cfg.NegativeTTL,
-		posTTL:   cfg.CacheTTL,
-		maxN:     cfg.CacheMaps,
-		maxB:     cfg.CacheBytes,
-		maxNeg:   maxNegativeEntries(cfg.CacheMaps),
-		maxBytes: maxBytes,
-		lru:      list.New(),
-		entries:  map[string]*list.Element{},
-		missing:  map[string]negativeEntry{},
-		negLRU:   list.New(),
-		inFlight: map[string]*flightState{},
+		store:     store,
+		now:       now,
+		ttl:       cfg.NegativeTTL,
+		posTTL:    cfg.CacheTTL,
+		maxN:      cfg.CacheMaps,
+		maxB:      cfg.CacheBytes,
+		maxNeg:    maxNegativeEntries(cfg.CacheMaps),
+		maxBytes:  maxBytes,
+		lru:       list.New(),
+		entries:   map[string]*list.Element{},
+		missing:   map[string]negativeEntry{},
+		negLRU:    list.New(),
+		inFlight:  map[string]*flightState{},
+		indexSlot: make(chan struct{}, 1),
 	}
 }
 
-// get returns the parsed map under key, nil with no error when there is
-// none, or an error when it cannot be read or parsed. It starts no store
+// get returns the parsed source map under key, as getObject does.
+func (c *mapCache) get(ctx context.Context, key string) (*sourcemap.Map, error) {
+	v, err := c.getObject(ctx, key)
+	m, _ := v.(*sourcemap.Map)
+	return m, err
+}
+
+// getIndex returns the parsed symbol index under key, as getObject does.
+func (c *mapCache) getIndex(ctx context.Context, key string) (*dsym.Index, error) {
+	v, err := c.getObject(ctx, key)
+	ix, _ := v.(*dsym.Index)
+	return ix, err
+}
+
+// getObject returns the parsed object under key: a symbol index for a
+// key under dsyms/, else a source map. It returns nil with no error when
+// there is none, or an error when it cannot be read or parsed. It starts no store
 // read if ctx has already ended, stops waiting on a shared load if ctx ends
 // while the load is in flight, and fences singleflight keys by per-key
 // invalidation generation so lookups started after an upload never join a
 // pre-upload read while unrelated keys stay unaffected.
-func (c *mapCache) get(ctx context.Context, key string) (*sourcemap.Map, error) {
+func (c *mapCache) getObject(ctx context.Context, key string) (cachedObject, error) {
 	m, done, fs, gen, err := c.lookupOrBegin(ctx, key)
 	if done {
 		return m, err
 	}
 	flightKey := strconv.FormatUint(gen, 10) + "\x00" + key
 	ch := c.loads.DoChan(flightKey, func() (any, error) {
-		if m, err, ok := c.lookup(key); ok {
+		if m, err, ok := c.lookupObject(key); ok {
 			return m, err
 		}
 		return c.load(ctx, key, fs, gen)
@@ -549,7 +621,7 @@ func (c *mapCache) get(ctx context.Context, key string) (*sourcemap.Map, error) 
 	select {
 	case res := <-ch:
 		c.releaseFlight(key, fs)
-		m, _ := res.Val.(*sourcemap.Map)
+		m, _ := res.Val.(cachedObject)
 		return m, res.Err
 	case <-ctx.Done():
 		// Keep fs alive until the bounded background load completes so a
@@ -562,26 +634,36 @@ func (c *mapCache) get(ctx context.Context, key string) (*sourcemap.Map, error) 
 	}
 }
 
-// lookup answers from memory when it can.
+// lookup answers from memory when it can, for a source map.
 func (c *mapCache) lookup(key string) (*sourcemap.Map, error, bool) {
+	v, err, ok := c.lookupObject(key)
+	m, _ := v.(*sourcemap.Map)
+	return m, err, ok
+}
+
+// lookupObject answers from memory when it can.
+func (c *mapCache) lookupObject(key string) (cachedObject, error, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	m, ok, err := c.lookupLocked(key)
 	return m, err, ok
 }
 
-func (c *mapCache) lookupLocked(key string) (*sourcemap.Map, bool, error) {
+func (c *mapCache) lookupLocked(key string) (cachedObject, bool, error) {
 	if el, ok := c.entries[key]; ok {
 		e := el.Value.(*cacheEntry)
 		if c.posTTL <= 0 || c.now().Before(e.until) {
 			c.lru.MoveToFront(el)
-			return e.m, true, nil
+			return e.val, true, nil
 		}
 		c.evict(el)
 	}
 	if neg, ok := c.missing[key]; ok {
 		if c.now().Before(neg.until) {
 			if neg.broken {
+				if isIndexKey(key) {
+					return nil, true, errBrokenIndex
+				}
 				return nil, true, errBrokenMap
 			}
 			return nil, true, nil
@@ -594,7 +676,7 @@ func (c *mapCache) lookupLocked(key string) (*sourcemap.Map, bool, error) {
 // lookupOrBegin returns a cached result (or ctx.Err() on miss) with done=true,
 // or registers an active flight reference for key and returns its current
 // per-key invalidation generation.
-func (c *mapCache) lookupOrBegin(ctx context.Context, key string) (*sourcemap.Map, bool, *flightState, uint64, error) {
+func (c *mapCache) lookupOrBegin(ctx context.Context, key string) (cachedObject, bool, *flightState, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if m, ok, err := c.lookupLocked(key); ok {
@@ -627,12 +709,24 @@ func (c *mapCache) releaseFlight(key string, fs *flightState) {
 	}
 }
 
-// load reads and parses one map for generation gen. The read is detached
+// load reads and parses one object for generation gen. The read is detached
 // from the request, because other requests may be waiting on the same load,
 // and bounded.
-func (c *mapCache) load(ctx context.Context, key string, fs *flightState, gen uint64) (*sourcemap.Map, error) {
+func (c *mapCache) load(ctx context.Context, key string, fs *flightState, gen uint64) (cachedObject, error) {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeReadTimeout)
 	defer cancel()
+	what, limit := "source map", c.maxBytes
+	if isIndexKey(key) {
+		what, limit = "symbol index", c.maxIndexBytes
+		// Public ingest names the UUIDs, so loads of different indexes
+		// run one at a time; another is refused, not queued.
+		select {
+		case c.indexSlot <- struct{}{}:
+			defer func() { <-c.indexSlot }()
+		default:
+			return nil, errIndexBusy
+		}
+	}
 	raw, err := c.store.Get(readCtx, key)
 	switch {
 	case errors.Is(err, ErrNotFound):
@@ -641,23 +735,49 @@ func (c *mapCache) load(ctx context.Context, key string, fs *flightState, gen ui
 	case err != nil:
 		c.remember(key, fs, gen, nil, true)
 		c.logStoreError(err)
-		return nil, fmt.Errorf("o11yrum: reading source map: %w", err)
-	case c.maxBytes > 0 && int64(len(raw)) > c.maxBytes:
+		return nil, fmt.Errorf("o11yrum: reading %s: %w", what, err)
+	case limit > 0 && int64(len(raw)) > limit:
 		c.remember(key, fs, gen, nil, true)
-		return nil, fmt.Errorf("o11yrum: source map %s is larger than %d bytes", key, c.maxBytes)
+		return nil, fmt.Errorf("o11yrum: %s %s is larger than %d bytes", what, key, limit)
 	}
-	m, err := sourcemap.Parse(raw, sourcemap.Limits{})
+	v, err := parseObject(key, raw)
 	if err != nil {
 		c.remember(key, fs, gen, nil, true)
 		return nil, err
 	}
-	c.remember(key, fs, gen, m, false)
+	// An index the cache cannot keep would be read and decoded again for
+	// every batch naming its UUID, which any client can send, so it is
+	// remembered as unusable instead. Uploads refuse such an index; this
+	// covers one stored under a larger cache_bytes. A source map too large
+	// to keep is still used, as before.
+	if isIndexKey(key) && v.Size() > c.maxB {
+		c.remember(key, fs, gen, nil, true)
+		return nil, fmt.Errorf("o11yrum: symbol index %s needs %d bytes, more than symbolication.cache_bytes (%d)", key, v.Size(), c.maxB)
+	}
+	c.remember(key, fs, gen, v, false)
+	return v, nil
+}
+
+// parseObject parses a symbol index for a key under dsyms/, else a source
+// map. It never returns a typed nil.
+func parseObject(key string, raw []byte) (cachedObject, error) {
+	if isIndexKey(key) {
+		ix, err := dsym.Decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		return ix, nil
+	}
+	m, err := sourcemap.Parse(raw, sourcemap.Limits{})
+	if err != nil {
+		return nil, err
+	}
 	return m, nil
 }
 
 // remember caches a load's result unless key itself was invalidated while it
 // loaded.
-func (c *mapCache) remember(key string, fs *flightState, gen uint64, m *sourcemap.Map, broken bool) {
+func (c *mapCache) remember(key string, fs *flightState, gen uint64, m cachedObject, broken bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.inFlight[key] != fs || fs.gen != gen {
@@ -678,7 +798,7 @@ func (c *mapCache) remember(key string, fs *flightState, gen uint64, m *sourcema
 	if size > c.maxB {
 		return
 	}
-	c.entries[key] = c.lru.PushFront(&cacheEntry{key: key, m: m, size: size, until: c.now().Add(c.posTTL)})
+	c.entries[key] = c.lru.PushFront(&cacheEntry{key: key, val: m, size: size, until: c.now().Add(c.posTTL)})
 	c.bytes += size
 	for c.lru.Len() > c.maxN || c.bytes > c.maxB {
 		c.evict(c.lru.Back())
@@ -696,7 +816,7 @@ func (c *mapCache) logStoreError(err error) {
 	if now-last < int64(storeErrorLogInterval) || !c.lastLogged.CompareAndSwap(last, now) {
 		return
 	}
-	c.log.Warn("o11yrum: reading a source map from the object store failed", slog.Any("error", err))
+	c.log.Warn("o11yrum: reading a source map or symbol index from the object store failed", slog.Any("error", err))
 }
 
 func (c *mapCache) evict(el *list.Element) {

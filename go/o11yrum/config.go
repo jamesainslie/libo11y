@@ -44,11 +44,14 @@ type Config struct {
 	Aggregation AggregationConfig `yaml:"aggregation"`
 	Sinks       SinksConfig       `yaml:"sinks"`
 
-	// ObjectStore is where uploaded source maps are kept. Without one the
-	// gateway accepts no uploads and does not symbolicate.
+	// ObjectStore is where uploaded source maps and dSYMs are kept.
+	// Without one the gateway accepts no uploads and does not
+	// symbolicate.
 	ObjectStore ObjectStoreConfig `yaml:"object_store"`
 	// Sourcemaps configures the source map upload endpoint.
 	Sourcemaps SourcemapsConfig `yaml:"sourcemaps"`
+	// Dsyms configures the dSYM upload endpoint.
+	Dsyms DsymsConfig `yaml:"dsyms"`
 	// Symbolication configures how error stacks are symbolicated.
 	Symbolication SymbolicationConfig `yaml:"symbolication"`
 	// Replay configures the session replay endpoint.
@@ -163,6 +166,9 @@ type AppConfig struct {
 	AppMetricLabels []string `yaml:"app_metric_labels"`
 	// Sourcemaps configures the app's source map uploads and lookups.
 	Sourcemaps AppSourcemaps `yaml:"sourcemaps"`
+	// Dsyms switches on the app's dSYM uploads and native symbolication.
+	// They are kept under the sourcemaps namespace.
+	Dsyms AppDsyms `yaml:"dsyms"`
 	// Replay configures the app's session replay.
 	Replay AppReplay `yaml:"replay"`
 }
@@ -185,6 +191,33 @@ type SourcemapsConfig struct {
 	// MaxUploadBytes caps one uploaded map, before and after gzip.
 	// Default 33554432 (32 MiB).
 	MaxUploadBytes int64 `yaml:"max_upload_bytes"`
+}
+
+// DsymsConfig configures the dSYM upload endpoint. An app accepts dSYMs
+// only with apps[].dsyms.enabled.
+type DsymsConfig struct {
+	// MaxUploadBytes caps one uploaded dSYM DWARF file, before and after
+	// gzip. It also caps the symbol index symbolication reads back for
+	// one binary. Reading and indexing an upload takes about five times this
+	// much memory. Default 134217728 (128 MiB), which fits the 103 MiB main
+	// dSYM of the Expo fixture app.
+	MaxUploadBytes int64 `yaml:"max_upload_bytes"`
+	// MaxConcurrent is how many dSYM uploads one gateway reads and indexes
+	// at once. Others wait. Default 1.
+	MaxConcurrent int `yaml:"max_concurrent"`
+}
+
+// defaultDsymUploadBytes is the default dsyms.max_upload_bytes.
+const defaultDsymUploadBytes = 128 << 20
+
+// AppDsyms configures one app's dSYMs.
+type AppDsyms struct {
+	// Enabled accepts dSYM uploads for the app, authorised by its
+	// sourcemaps.upload_token_file, and resolves the native frames of its
+	// crashes and hangs through them. Default false. dSYMs are kept by
+	// namespace, so apps that share a namespace share them: the native
+	// frames of each are resolved when any of them has dSYMs on.
+	Enabled bool `yaml:"enabled"`
 }
 
 // ObjectStoreConfig selects the object store. Set at most one field.
@@ -213,6 +246,18 @@ type S3StoreConfig struct {
 	Region       string `yaml:"region"`
 	Endpoint     string `yaml:"endpoint"`
 	UsePathStyle bool   `yaml:"use_path_style"`
+}
+
+// dsymNamespaces is the set of namespaces whose dSYMs symbolication
+// reads: those of the apps with dsyms.enabled.
+func (c *Config) dsymNamespaces() map[string]bool {
+	ns := map[string]bool{}
+	for _, a := range c.Apps {
+		if n := a.namespace(); a.Dsyms.Enabled && n != "" {
+			ns[n] = true
+		}
+	}
+	return ns
 }
 
 // namespace returns the key segment the app's source maps are kept
@@ -318,6 +363,8 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.Aggregation.MaxSeriesPerMetric, 2000)
 	setDefault(&c.Aggregation.MaxMetricsPerApp, 200)
 	setDefault(&c.Sourcemaps.MaxUploadBytes, 32<<20)
+	setDefault(&c.Dsyms.MaxUploadBytes, defaultDsymUploadBytes)
+	setDefault(&c.Dsyms.MaxConcurrent, 1)
 	c.Symbolication.applyDefaults()
 	c.Replay.applyDefaults()
 	for i := range c.Apps {
@@ -357,6 +404,8 @@ func (c *Config) validate() error {
 		{"aggregation.max_series_per_metric", int64(c.Aggregation.MaxSeriesPerMetric)},
 		{"aggregation.max_metrics_per_app", int64(c.Aggregation.MaxMetricsPerApp)},
 		{"sourcemaps.max_upload_bytes", c.Sourcemaps.MaxUploadBytes},
+		{"dsyms.max_upload_bytes", c.Dsyms.MaxUploadBytes},
+		{"dsyms.max_concurrent", int64(c.Dsyms.MaxConcurrent)},
 	} {
 		if f.v <= 0 {
 			return fmt.Errorf("%s must be positive", f.name)
@@ -542,7 +591,8 @@ func (o ObjectStoreConfig) validate() error {
 }
 
 // validateAppSourcemaps checks the app's namespace is a usable key
-// segment, and that an app accepting uploads has one.
+// segment, that an app accepting uploads has one, and that an app with
+// dSYMs accepts uploads.
 func validateAppSourcemaps(a AppConfig) error {
 	sm := a.Sourcemaps
 	if sm.Namespace != "" && !validSegment(sm.Namespace) {
@@ -550,6 +600,9 @@ func validateAppSourcemaps(a AppConfig) error {
 	}
 	if sm.UploadTokenFile != "" && a.namespace() == "" {
 		return fmt.Errorf("service_name %q cannot be an object key segment; set sourcemaps.namespace", a.ServiceName)
+	}
+	if a.Dsyms.Enabled && sm.UploadTokenFile == "" {
+		return errors.New("dsyms.enabled needs sourcemaps.upload_token_file, which authorises dSYM uploads")
 	}
 	return nil
 }

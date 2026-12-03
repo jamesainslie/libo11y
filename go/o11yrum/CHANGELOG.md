@@ -8,6 +8,43 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `POST /_o11y/v1/dsyms?service=` accepts a dSYM's Mach-O DWARF file, thin
+  or universal, for an app with `dsyms.enabled`, authorised with the app's
+  source map upload token. For each slice with an `LC_UUID` and DWARF it
+  stores the slice under `dsyms/<namespace>/<uuid>/dwarf` and a symbol
+  index under `dsyms/<namespace>/<uuid>/symbols.v1`, and answers 201 with
+  the UUIDs, architectures and index keys. dSYMs are off by default, and
+  an authorised upload for an app without them answers 403.
+- The `dsyms` section: `max_upload_bytes` caps a dSYM upload before and
+  after gzip (default 134217728, 128 MiB, above the 103 MiB main dSYM of
+  the Expo fixture app), and `max_concurrent` bounds the uploads one
+  gateway indexes at once (default 1). A configuration without a `dsyms`
+  section loads unchanged.
+- An upload answers 422 when its debug sections are compressed, repeat,
+  overlap or run past the end, when a universal file has more than 8
+  members or overlapping ones, when its symbol index would be larger than
+  `symbolication.cache_bytes`, or when indexing takes over 2 minutes.
+  `dsyms.enabled` needs `sourcemaps.upload_token_file`.
+- Native iOS stacks are symbolicated. A record with
+  `o11y.rum.error.binary_images` has its frames resolved through the
+  uploaded dSYM of each binary, by UUID, with one line per inlined
+  function, for apps with `dsyms.enabled`. Frames in binaries without a
+  dSYM keep their text.
+- Native records get a fingerprint over the exception type and the binary
+  and function of the first five resolved frames. It does not change with
+  the load address.
+- `o11yrum.dsyms.uploads` counts dSYM uploads by app and outcome.
+  `o11yrum.symbolication.frames` counts native frames too.
+- The `internal/dsym` package builds, encodes and reads the symbol index
+  with `debug/macho` and `debug/dwarf`.
+
+### Changed
+
+- The symbolication cache holds source maps and symbol indexes together,
+  bounded by the same `symbolication` limits and per-batch read budget.
+
 ## [0.5.2] - 2026-11-29
 
 ### Fixed

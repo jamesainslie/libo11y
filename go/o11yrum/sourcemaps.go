@@ -1,6 +1,7 @@
 package o11yrum
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -43,17 +44,11 @@ const uploadReadTimeout = 5 * time.Minute
 // maps is never refused. Every failed authentication is charged to the
 // client's rate limit, which bounds token guessing.
 func (h *Handler) serveUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+	a, ok := h.authorizeUpload(w, r, h.tel.upload)
+	if !ok {
 		return
 	}
 	q := r.URL.Query()
-	a := h.apps[q.Get("service")]
-	if a == nil || a.uploadToken == nil || !bearerMatches(r.Header.Get("Authorization"), a.uploadToken) {
-		h.refuseUpload(w, r, a)
-		return
-	}
 	ctx := r.Context()
 	label := a.cfg.ServiceName
 	version, updateID := q.Get("version"), q.Get("update_id")
@@ -70,15 +65,7 @@ func (h *Handler) serveUpload(w http.ResponseWriter, r *http.Request) {
 	body, err := readCapped(r.Body, r.Header.Get("Content-Encoding"), limit, limit)
 	if err != nil {
 		h.tel.upload(ctx, label, uploadBadRequest)
-		status := http.StatusBadRequest
-		switch {
-		case errors.Is(err, errTooLarge), errors.Is(err, errDecompressedTooLarge):
-			status = http.StatusRequestEntityTooLarge
-			err = fmt.Errorf("the source map is larger than %d bytes", limit)
-		case errors.Is(err, errEncoding):
-			status = http.StatusUnsupportedMediaType
-		}
-		http.Error(w, err.Error(), status)
+		refuseBody(w, err, "the source map", limit)
 		return
 	}
 	if _, err := sourcemap.Parse(body, sourcemap.Limits{}); err != nil {
@@ -102,11 +89,46 @@ func (h *Handler) serveUpload(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"key": key})
 }
 
+// uploadRecorder counts one upload by app and outcome.
+type uploadRecorder func(ctx context.Context, app, outcome string)
+
+// authorizeUpload checks an upload's method and bearer token. It answers
+// a request it refuses, counting the outcome with record, and returns
+// false. Otherwise it returns the app the service parameter names.
+func (h *Handler) authorizeUpload(w http.ResponseWriter, r *http.Request, record uploadRecorder) (*app, bool) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return nil, false
+	}
+	a := h.apps[r.URL.Query().Get("service")]
+	if a == nil || a.uploadToken == nil || !bearerMatches(r.Header.Get("Authorization"), a.uploadToken) {
+		h.refuseUpload(w, r, a, record)
+		return nil, false
+	}
+	return a, true
+}
+
+// refuseBody answers an upload body readCapped refused: 413 over the cap,
+// 415 for an unsupported encoding, 400 otherwise. what names the upload
+// in the message.
+func refuseBody(w http.ResponseWriter, err error, what string, limit int64) {
+	status := http.StatusBadRequest
+	switch {
+	case errors.Is(err, errTooLarge), errors.Is(err, errDecompressedTooLarge):
+		status = http.StatusRequestEntityTooLarge
+		err = fmt.Errorf("%s is larger than %d bytes", what, limit)
+	case errors.Is(err, errEncoding):
+		status = http.StatusUnsupportedMediaType
+	}
+	http.Error(w, err.Error(), status)
+}
+
 // refuseUpload answers a failed authentication with 401, or 429 once the
 // client has spent its rate limit. The response is the same for an
 // unknown app, an app without uploads and a wrong token, so it reveals
-// nothing about which apps exist.
-func (h *Handler) refuseUpload(w http.ResponseWriter, r *http.Request, a *app) {
+// nothing about which apps exist. record counts the outcome.
+func (h *Handler) refuseUpload(w http.ResponseWriter, r *http.Request, a *app, record uploadRecorder) {
 	label := appUnknown
 	if a != nil {
 		label = a.cfg.ServiceName
@@ -115,18 +137,18 @@ func (h *Handler) refuseUpload(w http.ResponseWriter, r *http.Request, a *app) {
 	if !ok {
 		// Without a key the attempt cannot be charged, so it is refused
 		// before the token is judged, as ingest refuses such a client.
-		h.tel.upload(r.Context(), label, uploadBadRequest)
+		record(r.Context(), label, uploadBadRequest)
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return
 	}
 	if allowed, wait := h.limit.allow(key); !allowed {
-		h.tel.upload(r.Context(), label, uploadRateLimited)
+		record(r.Context(), label, uploadRateLimited)
 		secs := max(1, int64(math.Ceil(wait.Seconds())))
 		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
 		http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 		return
 	}
-	h.tel.upload(r.Context(), label, uploadUnauthorized)
+	record(r.Context(), label, uploadUnauthorized)
 	w.Header().Set("WWW-Authenticate", "Bearer")
 	http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 }

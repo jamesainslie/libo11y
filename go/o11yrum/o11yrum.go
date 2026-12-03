@@ -32,6 +32,10 @@ type Handler struct {
 	symbols *symbolicator
 	// replaySlots holds one token per replay segment being handled.
 	replaySlots chan struct{}
+	// dsymSlots holds one token per dSYM upload being read and indexed.
+	dsymSlots chan struct{}
+	// dsymBuildTimeout bounds indexing one dSYM upload.
+	dsymBuildTimeout time.Duration
 	// reader serves the replay read API on its own listener.
 	reader *replayReader
 	// sweepStop is nil without a retention sweeper; sweepDone waits for it.
@@ -121,16 +125,20 @@ func NewHandler(opts ...Option) (*Handler, error) {
 		}
 	}
 	h.replaySlots = make(chan struct{}, cfg.Replay.MaxConcurrent)
+	h.dsymSlots = make(chan struct{}, cfg.Dsyms.MaxConcurrent)
+	h.dsymBuildTimeout = defaultDsymBuildTimeout
 	if h.reader, err = newReplayReader(h, cfg.resolvePath(cfg.Replay.ReadTokenFile)); err != nil {
 		return nil, err
 	}
 	if h.store != nil {
 		h.symbols = newSymbolicator(h.store, cfg.Symbolication, symbolicatorDeps{
-			maxValueLen: cfg.Limits.MaxValueLength,
-			maxMapBytes: cfg.Sourcemaps.MaxUploadBytes,
-			tel:         h.tel,
-			log:         h.log,
-			now:         s.now,
+			maxValueLen:   cfg.Limits.MaxValueLength,
+			maxMapBytes:   cfg.Sourcemaps.MaxUploadBytes,
+			maxIndexBytes: cfg.Dsyms.MaxUploadBytes,
+			tel:           h.tel,
+			log:           h.log,
+			now:           s.now,
+			native:        cfg.dsymNamespaces(),
 		})
 	}
 	for _, ac := range cfg.Apps {
@@ -146,6 +154,9 @@ func NewHandler(opts ...Option) (*Handler, error) {
 			if a.uploadToken, err = loadUploadToken(cfg.resolvePath(ac.Sourcemaps.UploadTokenFile)); err != nil {
 				return nil, fmt.Errorf("o11yrum: app %s: %w", ac.ServiceName, err)
 			}
+		}
+		if ac.Dsyms.Enabled && h.store == nil {
+			return nil, fmt.Errorf("o11yrum: app %s: dsyms.enabled needs an object store", ac.ServiceName)
 		}
 		if ac.Replay.Enabled {
 			a.replayNS = ac.replayNamespace()
@@ -220,6 +231,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.serveUpload(w, r)
+	case pathPrefix + "dsyms":
+		if h.store == nil {
+			http.NotFound(w, r)
+			return
+		}
+		h.serveDsymUpload(w, r)
 	case pathPrefix + "replay":
 		if h.store == nil {
 			http.NotFound(w, r)

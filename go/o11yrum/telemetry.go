@@ -53,6 +53,7 @@ type telemetry struct {
 	attrsRemoved metric.Int64Counter
 	sinkDuration metric.Float64Histogram
 	uploads      metric.Int64Counter
+	dsymUploads  metric.Int64Counter
 	frames       metric.Int64Counter
 
 	replaySegments metric.Int64Counter
@@ -105,6 +106,10 @@ func newTelemetry(mp metric.MeterProvider, log *slog.Logger) *telemetry {
 	if t.uploads, err = m.Int64Counter("o11yrum.sourcemaps.uploads", metric.WithUnit("{upload}"),
 		metric.WithDescription("Source map uploads the gateway handled, by app and outcome.")); !check("o11yrum.sourcemaps.uploads", err) {
 		t.uploads, _ = fallback.Int64Counter("o11yrum.sourcemaps.uploads")
+	}
+	if t.dsymUploads, err = m.Int64Counter("o11yrum.dsyms.uploads", metric.WithUnit("{upload}"),
+		metric.WithDescription("dSYM uploads the gateway handled, by app and outcome.")); !check("o11yrum.dsyms.uploads", err) {
+		t.dsymUploads, _ = fallback.Int64Counter("o11yrum.dsyms.uploads")
 	}
 	if t.frames, err = m.Int64Counter("o11yrum.symbolication.frames", metric.WithUnit("{frame}"),
 		metric.WithDescription("Stack frames symbolication handled, by app and result: hit, unmapped, miss, error or skipped.")); !check("o11yrum.symbolication.frames", err) {
@@ -182,6 +187,12 @@ func (t *telemetry) replayStore(ctx context.Context, op, outcome string, d time.
 // upload counts one source map upload.
 func (t *telemetry) upload(ctx context.Context, app, outcome string) {
 	t.uploads.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(telApp, app), attribute.String(telOutcome, outcome)))
+}
+
+// dsymUpload counts one dSYM upload.
+func (t *telemetry) dsymUpload(ctx context.Context, app, outcome string) {
+	t.dsymUploads.Add(ctx, 1, metric.WithAttributes(
 		attribute.String(telApp, app), attribute.String(telOutcome, outcome)))
 }
 

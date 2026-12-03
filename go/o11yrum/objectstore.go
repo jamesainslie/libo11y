@@ -107,6 +107,20 @@ func sourcemapKey(namespace, version, updateID, scriptPath string) string {
 	return "sourcemaps/" + namespace + "/" + version + "/" + updateID + "/" + hex.EncodeToString(sum[:16]) + ".map"
 }
 
+// dSYM objects. An upload stores, for each binary, its thin DWARF file
+// and the symbol index symbolication reads.
+const (
+	dsymRoot        = "dsyms/"
+	dsymDWARFObject = "dwarf"
+	dsymIndexObject = "symbols.v1"
+)
+
+// dsymKey is the object key of one object of the binary with the given
+// UUID, as 32 lower-case hex digits.
+func dsymKey(namespace, uuid, object string) string {
+	return dsymRoot + namespace + "/" + uuid + "/" + object
+}
+
 // FileStore keeps objects as files under a root directory.
 type FileStore struct{ root string }
 
