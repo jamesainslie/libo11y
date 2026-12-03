@@ -501,14 +501,48 @@ func TestIndexLoadsRunOneAtATime(t *testing.T) {
 		t.Fatalf("after the first load: %v, %v", ix, err)
 	}
 	// A frame whose index is busy is skipped, not counted as an error.
-	s := &symbolicator{cache: c, maxFrames: 50}
+	s := &symbolicator{cache: c, maxFrames: 50, batchBudget: time.Minute}
 	c.indexSlot <- struct{}{}
 	defer func() { <-c.indexSlot }()
 	c.invalidate(second)
+	reads := store.getCount(second)
 	tally := frameTally{}
+	budget := s.newBudget()
 	_, lr := nativeLogs("0 crash 0x00000001000014f6 0x100000000 + 5366", dsymX8664UUID+" 0x100000000 crash")
-	s.resolve(context.Background(), release{namespace: "shop-web"}, lr.Attributes(), tally, s.newBudget())
+	s.resolve(context.Background(), release{namespace: "shop-web"}, lr.Attributes(), tally, budget)
 	if tally[frameSkipped] != 1 {
+		t.Fatalf("tally %v", tally)
+	}
+	// The load was allowed and reached the occupied slot, which refused it
+	// without a store read.
+	if budget.loads != 1 || store.getCount(second) != reads || !budget.indexes[second].skipped {
+		t.Fatalf("the busy path did not run: %d loads, %d reads, %+v", budget.loads, store.getCount(second)-reads, budget.indexes[second])
+	}
+}
+
+// TestSymbolicateNativeWaitsNoLongerThanTheBatchDeadline checks a cold
+// index load holds the batch no longer than its deadline, and its frame
+// is then skipped, not resolved after the deadline.
+func TestSymbolicateNativeWaitsNoLongerThanTheBatchDeadline(t *testing.T) {
+	store := &gatedFirstGetStore{memStore: newMemStore(), started: make(chan struct{}), release: make(chan struct{})}
+	putFixtureIndex(t, store.memStore, "shop-web", "crash-arm64.dwarf")
+	s := newTestSymbolicator(store, time.Now)
+	timer := time.AfterFunc(3*time.Second, func() { close(store.release) })
+	defer func() {
+		if timer.Stop() {
+			close(store.release)
+		}
+	}()
+	budget := s.newBudget()
+	budget.deadline = time.Now().Add(100 * time.Millisecond)
+	_, lr := nativeLogs("0 crash 0x0000000100001500 0x100000000 + 5376", dsymArm64UUID+" 0x100000000 crash")
+	tally := frameTally{}
+	start := time.Now()
+	s.resolve(context.Background(), release{namespace: "shop-web"}, lr.Attributes(), tally, budget)
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("the batch waited %s for a load past its deadline", took)
+	}
+	if tally[frameSkipped] != 1 || tally[frameHit] != 0 {
 		t.Fatalf("tally %v", tally)
 	}
 }

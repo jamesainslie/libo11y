@@ -237,7 +237,9 @@ func (s *symbolicator) symbolicateNative(ctx context.Context, namespace, stack s
 // looked up one byte earlier, inside the call, which keeps a call that
 // ends a function or a line from resolving to what follows it. A frame
 // past the batch's deadline is skipped, even with its index cached:
-// public ingest picks the frames, and each costs a lookup.
+// public ingest picks the frames, and each costs a lookup. Waiting for a
+// cold index ends at the deadline too, and the deadline is checked again
+// just before the lookup.
 func (s *symbolicator) lookupNative(ctx context.Context, namespace string, images []binaryImage, f nativeFrame, pos int, budget *loadBudget) ([]dsym.Frame, string) {
 	im, ok := imageOf(images, f)
 	if !ok || !validSegment(namespace) || budget.expired() {
@@ -251,6 +253,9 @@ func (s *symbolicator) lookupNative(ctx context.Context, namespace string, image
 		return nil, frameError
 	case r.ix == nil:
 		return nil, frameMiss
+	}
+	if budget.expired() {
+		return nil, frameSkipped // the index came in after the batch's deadline
 	}
 	off := f.offset
 	if pos > 0 && off > 0 {
@@ -283,8 +288,13 @@ func (s *symbolicator) index(ctx context.Context, key string, budget *loadBudget
 	case !budget.allow():
 		r.skipped = true
 	default:
-		r.ix, r.err = s.cache.getIndex(ctx, key)
-		if errors.Is(r.err, errIndexBusy) {
+		// The wait ends at the batch's deadline; the load itself goes on,
+		// detached and bounded, for the cache.
+		wait, cancel := context.WithDeadline(ctx, budget.deadline)
+		r.ix, r.err = s.cache.getIndex(wait, key)
+		late := r.err != nil && ctx.Err() == nil && errors.Is(wait.Err(), context.DeadlineExceeded)
+		cancel()
+		if late || errors.Is(r.err, errIndexBusy) {
 			r = indexLoad{skipped: true}
 		}
 	}
