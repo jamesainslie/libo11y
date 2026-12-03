@@ -254,6 +254,9 @@ durations are reported in seconds, while breadcrumb ages use milliseconds.
 | Attribute | Type | Sensitivity | Cardinality | Meaning |
 |---|---|---|---|---|
 | `o11y.rum.error.breadcrumbs` | string | internal | unbounded | actions, view changes, and requests preceding an error, oldest first, one per line as `<kind> <label> -<age>ms`; HTTP breadcrumbs include method, host, and status or `failed` (excluding paths), and RPC breadcrumbs use the RPC method |
+| `o11y.rum.error.binary_images` | string | internal | unbounded | the binaries a native stack's frames are in, one per line as `<UUID> <load address> <name>` (spec 1.4.0); the gateway finds each binary's dSYM by its UUID |
+| `o11y.rum.error.signal` | string | public | bounded | the POSIX signal that ended the process of a native crash, such as `SIGSEGV` (spec 1.4.0) |
+| `o11y.rum.error.hang_duration` | double | public | unbounded | seconds the main thread was unresponsive in a native hang (spec 1.4.0) |
 | `o11y.rum.vital.attribution.input_delay`, `.processing_duration`, `.presentation_delay` | double | public | unbounded | INP attribution timings |
 | `o11y.rum.vital.attribution.interaction_type` | string | public | enum | INP interaction type: `pointer` or `keyboard` |
 | `o11y.rum.vital.attribution.time_to_first_byte` | double | public | unbounded | LCP and FCP time-to-first-byte attribution |
@@ -590,7 +593,7 @@ ratings.
 
 | Event | Records | Required attributes | Optional attributes |
 |---|---|---|---|
-| `o11y.rum.error` | an error captured by RUM | `o11y.rum.error.source`, `exception.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.error.fingerprint` (computed by the gateway when an object store is configured), `o11y.rum.error.breadcrumbs`, `o11y.rum.replay.segment` (attached by the replay collector once the local uploader has allocated a segment for the session; not yet declared in the registry event group) |
+| `o11y.rum.error` | an error captured by RUM | `o11y.rum.error.source`, `exception.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.error.fingerprint` (computed by the gateway when an object store is configured), `o11y.rum.error.breadcrumbs`, `o11y.rum.error.binary_images`, `o11y.rum.error.signal` and `o11y.rum.error.hang_duration` (native crashes and hangs, spec 1.4.0), `o11y.rum.replay.segment` (attached by the replay collector once the local uploader has allocated a segment for the session; not yet declared in the registry event group) |
 | `o11y.rum.frustration` | a frustration signal on a UI element | `o11y.rum.frustration.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.element.selector`, `o11y.rum.replay.segment` (attached by the replay collector once the local uploader has allocated a segment for the session; not yet declared in the registry event group) |
 | `o11y.rum.session.start` | session start | `session.id`, `o11y.rum.platform` | `o11y.rum.config.version` (from the session record when present; not yet declared in the registry event group) |
 | `o11y.rum.session.end` | session end | `session.id`, `o11y.rum.session.retained` | none |

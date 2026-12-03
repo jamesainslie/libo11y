@@ -1,6 +1,6 @@
 # The libo11y telemetry specification
 
-Version 1.3.0. Normative keywords (MUST, SHOULD, MAY)
+Version 1.4.0. Normative keywords (MUST, SHOULD, MAY)
 follow RFC 2119.
 
 This document is the human-readable form of the machine registry under
@@ -474,8 +474,9 @@ for CLS and INP on long-lived views.
 ### Detail attributes
 
 Kept sessions send detail beyond the view summary. The group
-`registry.o11y.rum.detail` holds its attributes: error breadcrumbs on
-`o11y.rum.error`, vital attribution on the semconv event
+`registry.o11y.rum.detail` holds its attributes: error breadcrumbs and,
+from 1.4.0, the native crash and hang attributes on `o11y.rum.error`,
+vital attribution on the semconv event
 `browser.web_vital`, and resource type and Server-Timing entries on
 resource spans. docs/RUM.md lists them.
 
@@ -501,6 +502,40 @@ requests have finished and the page has been idle for 100 ms, capped at
 span links to the view it happened on, and a view the action caused links
 back to it.
 
+### Native crashes and hangs
+
+Spec 1.4.0 adds what a native crash or hang needs on `o11y.rum.error`.
+Its source is `crash` or `hang`, the members 1.3.0 already has, and the
+view summary counts it as `o11y.rum.summary.errors.crash` or
+`o11y.rum.summary.errors.hang`.
+
+- `exception.type` is the Objective-C or Swift exception name when the
+  operating system reports one, else the Mach exception name (such as
+  `EXC_BAD_ACCESS`), else the signal name. A hang has the type `AppHang`.
+- `exception.stacktrace` holds the crashed thread's stack, or the main
+  thread's for a hang, innermost frame first, one frame per line as
+  `<index> <binary> 0x<address> 0x<load address> + <offset>`, where
+  offset is decimal and counts from the start of the binary's `__TEXT`
+  segment. A gateway that symbolicates the stack rewrites each frame it
+  resolves as `<index> <binary> 0x<address> <function> (<file>:<line>)`,
+  one line per inlined function, and leaves the others as they were.
+- `o11y.rum.error.binary_images` lists the binaries those frames are in,
+  one per line as `<UUID> <load address> <name>`. It MUST be present on a
+  record whose stack has native frames, and a gateway treats a record
+  that carries it as native.
+- `o11y.rum.error.signal` is the POSIX signal that ended the process, and
+  `o11y.rum.error.hang_duration` the seconds the main thread was
+  unresponsive.
+
+The operating system delivers most reports on a later launch. Such a
+record carries the `session.id` and `o11y.rum.view.id` that were current
+when it happened, and its time is when it happened, as far as the report
+tells. The launch that delivers it also sends one more summary of that
+view, with only the error count, `o11y.rum.summary.time_on_view` 0 and
+the `o11y.rum.summary.seq` the view's next summary would have had. When
+the earlier process never sent the view's first summary, that seq is 0,
+so the view is still counted once.
+
 ### Over-the-air updates
 
 `o11y.rum.app.update_id` identifies the over-the-air update a mobile app
@@ -515,11 +550,11 @@ release stamps one schema URL and pins one semconv version. A stable spec
 item is never renamed or removed without a major version bump.
 
 - **Schema URL.** The URL ends in the bare spec version:
-  `https://schemas.o11y.ing/libo11y/1.3.0` (`spec.SchemaURL` in
+  `https://schemas.o11y.ing/libo11y/1.4.0` (`spec.SchemaURL` in
   Go, `SCHEMA_URL` in TypeScript, `o11y.spec.schema_url` in Zig,
   `O11Y_SCHEMA_URL` in C), stamped on every resource.
 - **Version history.** The manifest lists every spec version in
-  `versions`, currently `[1.0.0, 1.1.0, 1.2.0, 1.3.0]`. The list starts at
+  `versions`, currently `[1.0.0, 1.1.0, 1.2.0, 1.3.0, 1.4.0]`. The list starts at
   1.0.0, ends at the version in `schema_url`, and ascends.
   `make spec-check` and `make spec-generate` both fail on a history that
   breaks these rules.
@@ -542,8 +577,9 @@ item is never renamed or removed without a major version bump.
   `make schema-published` fails unless the schema URL serves the generated
   file byte for byte, and it must pass before the tag is created.
 
-Status: spec 1.3.0 is released. Its schema file is served at its schema
-URL, and the commit is tagged `spec/v1.3.0`. Spec 1.2.0 is tagged
+Status: spec 1.4.0 is not released yet. Spec 1.3.0 is released: its
+schema file is served at its schema URL, and the commit is tagged
+`spec/v1.3.0`. Spec 1.2.0 is tagged
 `spec/v1.2.0`, spec 1.1.0 is tagged `spec/v1.1.0`, and spec 1.0.0 is
 tagged `spec/v1.0.0` together with `go/v0.1.0`. The TypeScript packages
 implement spec 1.3.0 from `ts/v0.3.0`, `ts/v0.4.0` included, and

@@ -97,7 +97,7 @@ test("RUM conventions", () => {
 });
 
 test("captured console records (spec 1.2.0)", () => {
-  assert.equal(SPEC_VERSION, "1.3.0");
+  assert.equal(SPEC_VERSION, "1.4.0");
   assert.equal(ATTR_LOG_SOURCE, "o11y.log.source");
   assert.deepEqual([...LOG_SOURCE_VALUES], ["logger", "console"]);
   assert.equal(SENSITIVITY_OF.get("o11y.log.source"), "public");
@@ -143,4 +143,14 @@ test("spec 1.3.0 mints the RUM detail attributes and the span shape marker", () 
     "other",
   ]);
   assert.equal(SENSITIVITY_OF.get("o11y.rum.error.breadcrumbs"), "internal");
+});
+
+test("spec 1.4.0 mints the native crash and hang attributes of o11y.rum.error", () => {
+  assert.equal(spec.ATTR_RUM_ERROR_BINARY_IMAGES, "o11y.rum.error.binary_images");
+  assert.equal(spec.ATTR_RUM_ERROR_SIGNAL, "o11y.rum.error.signal");
+  assert.equal(spec.ATTR_RUM_ERROR_HANG_DURATION, "o11y.rum.error.hang_duration");
+  assert.equal(SENSITIVITY_OF.get("o11y.rum.error.binary_images"), "internal");
+  assert.equal(SENSITIVITY_OF.get("o11y.rum.error.signal"), "public");
+  assert.equal(spec.RUM_ERROR_SOURCE_VALUE_CRASH, "crash");
+  assert.equal(spec.RUM_ERROR_SOURCE_VALUE_HANG, "hang");
 });

@@ -64,7 +64,7 @@ RUM spans measure transitions and interactions rather than whole page dwell time
 | Event | Required attributes | Brief |
 |---|---|---|
 | `o11y.request.summary` | `http.request.method`, `http.response.status_code`, `o11y.outcome`, `o11y.duration` | Wide event: one per request, flushed at request end (fires on panic), carrying identity, outcome, duration, and everything accumulated on the request record. The primary analytics record. |
-| `o11y.rum.error` | `o11y.rum.error.source`, `exception.type`, `session.id`, `o11y.rum.view.id` | An error RUM captured, with its source and, after symbolication, its fingerprint. |
+| `o11y.rum.error` | `o11y.rum.error.source`, `exception.type`, `session.id`, `o11y.rum.view.id` | An error RUM captured, with its source and, after symbolication, its fingerprint. A native crash or hang (source crash or hang) carries its stack in exception.stacktrace, innermost frame first, one frame per line as "<index> <binary> 0x<address> 0x<load address> + <offset>", and the binaries of those frames in o11y.rum.error.binary_images. A report the operating system delivers on a later launch carries the session.id and o11y.rum.view.id that were current when it happened, and its time. |
 | `o11y.rum.frustration` | `o11y.rum.frustration.type`, `session.id`, `o11y.rum.view.id` | A frustration signal on a UI element. |
 | `o11y.rum.session.end` | `session.id`, `o11y.rum.session.retained` | A RUM session ended, with the reason its telemetry was kept. |
 | `o11y.rum.session.start` | `session.id`, `o11y.rum.platform` | A RUM session started. |
