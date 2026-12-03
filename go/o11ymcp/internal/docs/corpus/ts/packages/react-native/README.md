@@ -72,7 +72,8 @@ modules.
   until `@libo11y/rum-react-native`'s `errors()` turns it into a record.
   It keeps a report only when the report names its process (iOS 17 and
   later) and that process wrote context by the time the report's payload
-  ended, which it does only while RUM records under consent. It drops any other report, and one from before
+  began, which it does only while RUM records under consent, so consent
+  covered the whole time the report may have happened in. It drops any other report, and one from before
   recording was switched on. It remembers handled reports for 8 days, so
   a report delivered again is not kept twice. Two reports alike, such as
   two identical hangs, are kept apart by where they are in MetricKit's
@@ -88,7 +89,9 @@ modules.
 
 Everything lives under the app's `Application Support/libo11y`, which is
 excluded from backups. Revoking consent deletes the reports and the
-history, and the revoke returns once they are gone.
+history, and the revoke returns once they are gone. A file it cannot
+delete is reported to JavaScript; the module still records nothing more
+in that process, and the next revoke or denied start deletes again.
 
 The JavaScript looks the module up without importing anything native.
 An app binary built before the module, an Android build, a bare React

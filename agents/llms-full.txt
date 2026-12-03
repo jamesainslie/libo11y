@@ -10849,7 +10849,8 @@ modules.
   until `@libo11y/rum-react-native`'s `errors()` turns it into a record.
   It keeps a report only when the report names its process (iOS 17 and
   later) and that process wrote context by the time the report's payload
-  ended, which it does only while RUM records under consent. It drops any other report, and one from before
+  began, which it does only while RUM records under consent, so consent
+  covered the whole time the report may have happened in. It drops any other report, and one from before
   recording was switched on. It remembers handled reports for 8 days, so
   a report delivered again is not kept twice. Two reports alike, such as
   two identical hangs, are kept apart by where they are in MetricKit's
@@ -10865,7 +10866,9 @@ modules.
 
 Everything lives under the app's `Application Support/libo11y`, which is
 excluded from backups. Revoking consent deletes the reports and the
-history, and the revoke returns once they are gone.
+history, and the revoke returns once they are gone. A file it cannot
+delete is reported to JavaScript; the module still records nothing more
+in that process, and the next revoke or denied start deletes again.
 
 The JavaScript looks the module up without importing anything native.
 An app binary built before the module, an Android build, a bare React
@@ -11327,10 +11330,15 @@ it happened, and nothing of the launch that delivers it, such as the
 current user ID. While RUM runs, every change of session, screen, screen
 name or whether the session is kept, and every move to the background,
 writes them to a small history file through the module, which adds the
-process ID and start time. A report maps to the last entry its own
-process wrote at or before the report's time. A report without a process
-ID, or whose process wrote no entry by then, is dropped, because nothing
-shows that process recorded under consent when it happened. A fatal JavaScript error marks its entry, so the native crash
+process ID and start time. MetricKit gives a report only the time range
+of the payload it came in, so the report may have happened anywhere in
+it. A report maps to the last entry its own process wrote at or before
+the range's end, and is kept only when that process wrote an entry at or
+before the range's start, so consent covered the whole range. Any other
+report, and one without a process ID, is dropped, because nothing shows
+its process recorded under consent when it happened. The cost: reports
+from the launch that first granted consent, and any whose range starts
+before its launch wrote its first entry, are dropped. A fatal JavaScript error marks its entry, so the native crash
 React Native raises for it (`RCTFatal`) is not reported a second time.
 The error also counts in a view summary of that screen, so the gateway's
 error metrics include it for every consented session: in the screen's
@@ -11352,11 +11360,22 @@ A report of an earlier session keeps the decision that session had: it
 is sent when the session was kept, and when sampling left it out it is
 not sent but still counted in the summary. A report is acknowledged, and
 deleted from the module, once the pipeline took its record and a flush
-exported it to delivery or its retry queue, so a crash before the export
-does not lose it. A report whose record the pipeline dropped, as a
-failing `attrReplacer` does, stays for the next read, and a report read
-again is counted only once. Revoking consent returns once the module has
-deleted what it holds. The module reads
+exported its record and summary to delivery or its retry queue, so a
+crash before the export does not lose it. Only then is it marked counted.
+A report whose record the pipeline dropped, as a failing `attrReplacer`
+does, stays for the next read. One read again after a failed flush sends
+its record and its summary again; one read again after it was marked
+counted sends its record but no summary.
+
+Delivery is known per batch, not per record. A flush that fails for any
+batch of logs leaves every report of that read for the next one, so a
+report whose own batch did get through is sent, and counted, twice, and
+a record the batch processor drops when its queue is full is not seen.
+
+Revoking consent, or a launch that starts denied, returns once the
+module has deleted what it holds. When it cannot delete a file, it still
+stops recording in that process, the failure is logged, and the next
+revoke or denied start deletes again. The module reads
 its reports when `errors()` starts, 15 and 60 seconds later, then every
 minute while RUM records, because MetricKit delivers a moment after
 launch and sometimes later.
