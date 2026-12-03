@@ -1158,3 +1158,51 @@ test("nothing is read or recorded while the module cannot be enabled", async () 
   assert.deepEqual(h.events("o11y.rum.error"), []);
   assert.equal(raw.diagnostics.length, 1);
 });
+
+test("the startup poll runs once the module is enabled, however late that is", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const enable = raw.setRecording.bind(raw);
+  raw.setRecording = (on) =>
+    new Promise<void>((resolve) =>
+      setTimeout(() => {
+        enable(on);
+        resolve();
+      }, 20),
+    );
+  raw.history.push(
+    entry({ at: TIME_ORIGIN - 60_000, pid: 40, processStart: TIME_ORIGIN - 90_000, viewId: "v-old" }),
+  );
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  const h = await start(raw);
+  await new Promise((r) => setTimeout(r, 50));
+  await h.idle();
+  assert.deepEqual(raw.diagnostics, [], "the report on disk waited for a later poll");
+});
+
+test("a poll that resumes after a revoke and a new grant writes and acknowledges nothing", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const { h } = await startWithOld(raw);
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  // The poll's count mark is still on its way to the module when consent is revoked.
+  const write = raw.recordContext.bind(raw);
+  let release = (): void => {};
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  raw.recordContext = (json) => (json.includes('"late":true') ? held.then(() => true) : write(json));
+  const acks: string[][] = [];
+  const ack = raw.acknowledgeDiagnostics.bind(raw);
+  raw.acknowledgeDiagnostics = (ids) => {
+    acks.push([...ids]);
+    ack(ids);
+  };
+  pollNow();
+  await h.idle();
+  assert.deepEqual(acks, [], "acknowledged before its mark was written");
+  await h.telemetry.consent.revoke();
+  h.telemetry.consent.grant();
+  await h.idle();
+  release();
+  await h.idle();
+  assert.deepEqual(acks, [], "the revoked grant's poll acknowledged after the revoke");
+});

@@ -383,8 +383,12 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
         const report = await rt.telemetry.forceFlush();
         delivered = !report.errors.some((e) => e.signal === "logs" || e.signal === "lifecycle");
       }
+      // A revoke while this poll waited ends it: what a later grant's module holds is not this
+      // grant's to mark or acknowledge.
+      if (stopped) return;
       // A report is acknowledged once its mark is on disk, so a later launch never counts it again.
       const marked = delivered ? await Promise.all(marks.map((mark) => mark())) : [];
+      if (stopped) return;
       native.acknowledgeDiagnostics([...dropped, ...recorded.filter((_, i) => marked[i] === true)]);
     } catch (err) {
       diag.warn("o11y: rum: reading native reports failed", err);
@@ -415,6 +419,8 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       if (stopped) return;
       enabled = true;
       write();
+      // The startup poll, when the timer for it fired before the module was enabled.
+      void poll();
     },
     (err: unknown) => diag.warn("o11y: rum: the native module could not start recording", err),
   );

@@ -32,6 +32,8 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   private static let maxAge: TimeInterval = 7 * 24 * 60 * 60
   private static let maxTombstones = 256
   private static let tombstoneAge: Double = 8 * 24 * 60 * 60 * 1000
+  /// What a cleanup that could not write its marker leaves in the flag, so it holds no time.
+  private static let invalidFlag = "cleanup-pending"
   /// How far after its payload ended a process may have started and still be the report's.
   private static let slackMillis: Double = 60_000
   /// At most this many bytes of reports go to JavaScript in one call; the rest wait for the next.
@@ -91,7 +93,7 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
       guard let root = root, let flag = recordingFile else { return }
       if on {
         // Recording that a failed delete left behind is not this consent's: finish deleting first.
-        if off || cleanupPending() { try cleanUp() }
+        if off || cleanupPending() || flagInvalid() { try cleanUp() }
         off = false
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         // Telemetry that waits on this device is not for a restored backup of it.
@@ -121,7 +123,13 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   private func cleanUp() throws {
     guard let root = root, let marker = cleanupFile else { return }
     try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-    if !cleanupPending() { fm.createFile(atPath: marker.path, contents: Data()) }
+    // Without the marker on disk, the flag is invalidated instead, so a later launch cannot take
+    // it for consent and must clean up first.
+    if !cleanupPending(), !fm.createFile(atPath: marker.path, contents: Data()), let flag = recordingFile,
+      fm.fileExists(atPath: flag.path)
+    {
+      try? Data(Self.invalidFlag.utf8).write(to: flag, options: .atomic)
+    }
     var failed: [String] = []
     for url in [recordingFile, reportsDir, historyFile, tombstoneFile].compactMap({ $0 })
     where fm.fileExists(atPath: url.path) {
@@ -171,7 +179,8 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
 
   func contextHistory() -> String {
     queue.sync {
-      guard !cleanupPending(), let file = historyFile, let data = try? Data(contentsOf: file) else { return "[]" }
+      guard !off, !cleanupPending(), let file = historyFile, let data = try? Data(contentsOf: file)
+      else { return "[]" }
       return String(data: data, encoding: .utf8) ?? "[]"
     }
   }
@@ -179,7 +188,7 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   /// The kept reports, oldest first, up to maxBatchBytes of them (always at least one).
   func pendingDiagnostics() -> String {
     queue.sync {
-      if cleanupPending() { return "[]" }
+      if off || cleanupPending() { return "[]" }
       var reports: [[String: Any]] = []
       var bytes = 0
       for url in reportFiles().sorted(by: { modified($0) < modified($1) }) {
@@ -223,15 +232,25 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   }
 
   private func isRecording() -> Bool {
-    guard !off, !cleanupPending(), let flag = recordingFile else { return false }
-    return fm.fileExists(atPath: flag.path)
+    recordingSince() != nil
   }
 
   /// When recording was switched on, epoch milliseconds; nil when it is off.
   private func recordingSince() -> Double? {
-    guard !off, !cleanupPending(), let flag = recordingFile, let data = fm.contents(atPath: flag.path)
-    else { return nil }
-    return Double(String(data: data, encoding: .utf8) ?? "") ?? 0
+    guard !off, !cleanupPending() else { return nil }
+    return flagSince()
+  }
+
+  /// The time the flag holds; nil when there is no flag or it holds none, as an invalidated one.
+  private func flagSince() -> Double? {
+    guard let flag = recordingFile, let data = fm.contents(atPath: flag.path) else { return nil }
+    return Double(String(data: data, encoding: .utf8) ?? "")
+  }
+
+  /// Whether a flag is there that holds no time: one a cleanup invalidated.
+  private func flagInvalid() -> Bool {
+    guard let flag = recordingFile else { return false }
+    return fm.fileExists(atPath: flag.path) && flagSince() == nil
   }
 
   /// The acknowledged report IDs, with when each was acknowledged.
