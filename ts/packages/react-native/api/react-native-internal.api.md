@@ -124,7 +124,7 @@ export interface Libo11yNative {
     pendingDiagnostics(): Promise<NativeDiagnostic[]>;
     prewarmed(): boolean;
     processStart(): number | undefined;
-    recordContext(entry: NativeContextEntry): void;
+    recordContext(entry: NativeContextEntry): Promise<boolean>;
     setRecording(on: boolean): Promise<void>;
 }
 

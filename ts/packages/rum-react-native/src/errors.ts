@@ -107,7 +107,20 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
     // RUM erases its storage on a denied start and on every revoke, also when this collector is not
     // running (remote configuration switched it off): the native module then stops keeping reports
     // and deletes what it holds, and the erase waits until it has.
-    ...(env.native === undefined ? {} : { clear: () => env.native?.setRecording(false) }),
+    ...(env.native === undefined
+      ? {}
+      : {
+          clear: async () => {
+            try {
+              await env.native?.setRecording(false);
+            } catch (err) {
+              // The module stops recording in this process anyway; the next denied start or
+              // revoke deletes again.
+              diag.warn("o11y: rum: the native module could not delete what it holds", err);
+              throw err;
+            }
+          },
+        }),
     start(rt: RumRuntime) {
       let stopped = false;
       let recording = false;

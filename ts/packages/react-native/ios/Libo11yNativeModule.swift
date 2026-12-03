@@ -5,9 +5,9 @@ import ExpoModulesCore
 /// src/native.ts in @libo11y/react-native, which finds the module through
 /// globalThis.expo.modules.Libo11yNative and works without it.
 ///
-/// Writes go to a serial queue and return at once. setRecording and the two reads,
-/// contextHistory and pendingDiagnostics, are async functions, so the JavaScript thread never
-/// waits on MetricKit's work or the disk, and a revoke can wait for the deletion. Strings carry
+/// setRecording, recordContext and the two reads, contextHistory and pendingDiagnostics, are async
+/// functions, so the JavaScript thread never waits on MetricKit's work or the disk, a revoke can
+/// wait for the deletion and learn when it failed, and a context write says whether it was kept. Strings carry
 /// JSON both ways, so the JavaScript side validates every field.
 public final class Libo11yNativeModule: Module {
   public func definition() -> ModuleDefinition {
@@ -30,11 +30,11 @@ public final class Libo11yNativeModule: Module {
     }
 
     AsyncFunction("setRecording") { (on: Bool) in
-      Libo11yDiagnostics.shared.setRecording(on)
+      try Libo11yDiagnostics.shared.setRecording(on)
     }
 
-    Function("recordContext") { (json: String) in
-      Libo11yDiagnostics.shared.recordContext(json)
+    AsyncFunction("recordContext") { (json: String) -> Bool in
+      return Libo11yDiagnostics.shared.recordContext(json)
     }
 
     AsyncFunction("contextHistory") { () -> String in

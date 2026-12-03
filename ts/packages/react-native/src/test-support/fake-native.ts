@@ -18,7 +18,8 @@ export interface FakeNativeModule {
   processStart(): unknown;
   /** Synchronous here; a test may replace it with an async function, as in the module. */
   setRecording(on: boolean): void | Promise<void>;
-  recordContext(json: string): void;
+  /** Keeps the entry, as the module does, only while recording; says whether it did. */
+  recordContext(json: string): boolean | Promise<boolean>;
   /** An async function, as in the module. */
   contextHistory(): Promise<string>;
   /** An async function, as in the module. */
@@ -60,7 +61,9 @@ export function fakeNativeModule(o: FakeNativeModuleOptions = {}): FakeNativeMod
     },
     recordContext(json) {
       m.calls.push(["recordContext", json]);
+      if (!m.recording) return false;
       m.history.push(JSON.parse(json));
+      return true;
     },
     contextHistory: async () => {
       m.historyReads++;

@@ -8,9 +8,9 @@ import MetricKit
 /// - `recording`: present while RUM records under consent, holding when recording was switched on
 ///   (epoch milliseconds). Without it, reports are dropped as they arrive, and so is a report whose
 ///   payload ended before that time. A report is kept only when it names its process (iOS 17 and
-///   later) and `context.json` holds an entry that process wrote at or before the payload ended,
+///   later) and `context.json` holds an entry that process wrote at or before the payload began,
 ///   which it does only while RUM records under consent; any other report is dropped, because
-///   nothing shows its process had consent when it happened. Switching it off also deletes the reports, the history and the tombstones.
+///   nothing shows its process had consent for the whole window it may have happened in. Switching it off also deletes the reports, the history and the tombstones.
 /// - `acknowledged.json`: the IDs of the reports JavaScript acknowledged in the last 8 days, so a
 ///   report MetricKit delivers again (pastDiagnosticPayloads) is not kept twice.
 /// - `diagnostics/<id>.json`: one file per report, id the SHA-256 of MetricKit's JSON for it and of
@@ -37,6 +37,9 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
 
   private let queue = DispatchQueue(label: "ing.o11y.libo11y.diagnostics")
   private var started = false
+  /// Set by setRecording(false): this process keeps nothing more, even when deleting the flag
+  /// failed. A later setRecording(true) clears it.
+  private var off = false
   private let fm = FileManager.default
 
   private lazy var root: URL? = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -71,11 +74,16 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   // MARK: JavaScript
 
   /// Runs on the module's async function queue, not the JavaScript thread, and returns once done,
-  /// so JavaScript can wait for the deletion a revoke needs.
-  func setRecording(_ on: Bool) {
-    queue.sync {
+  /// so JavaScript can wait for the deletion a revoke needs. Off throws when a file could not be
+  /// deleted; the module records nothing more in this process anyway, and the next off (a denied
+  /// start or a revoke) deletes again.
+  func setRecording(_ on: Bool) throws {
+    try queue.sync {
       guard let root = root, let flag = recordingFile else { return }
       if on {
+        // Recording that a failed delete left switched on is not this consent's.
+        if off { try? fm.removeItem(at: flag) }
+        off = false
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         // Telemetry that waits on this device is not for a restored backup of it.
         var dir = root
@@ -87,28 +95,43 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
           fm.createFile(atPath: flag.path, contents: since.data(using: .utf8))
         }
       } else {
-        try? fm.removeItem(at: flag)
-        if let dir = reportsDir { try? fm.removeItem(at: dir) }
-        if let file = historyFile { try? fm.removeItem(at: file) }
-        if let file = tombstoneFile { try? fm.removeItem(at: file) }
+        off = true
+        var failed: [String] = []
+        for url in [flag, reportsDir, historyFile, tombstoneFile].compactMap({ $0 })
+        where fm.fileExists(atPath: url.path) {
+          do {
+            try fm.removeItem(at: url)
+          } catch {
+            failed.append(url.lastPathComponent)
+          }
+        }
+        if !failed.isEmpty { throw CleanupFailed(files: failed) }
       }
     }
   }
 
-  func recordContext(_ json: String) {
-    queue.async { [self] in
+  /// What setRecording(false) could not delete.
+  struct CleanupFailed: Error, CustomStringConvertible {
+    let files: [String]
+    var description: String { "libo11y: could not delete \(files.joined(separator: ", "))" }
+  }
+
+  /// Appends one entry while recording, and returns whether it did.
+  func recordContext(_ json: String) -> Bool {
+    queue.sync {
       guard isRecording(), let file = historyFile,
         let data = json.data(using: .utf8),
         var entry = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-      else { return }
+      else { return false }
       entry["pid"] = Libo11yProcess.pid
       if let start = Libo11yProcess.startEpochMillis { entry["processStart"] = start }
       var history = readHistory()
       history.append(entry)
       if history.count > Self.maxHistory { history.removeFirst(history.count - Self.maxHistory) }
-      if let out = try? JSONSerialization.data(withJSONObject: history) {
-        try? out.write(to: file, options: .atomic)
-      }
+      guard let out = try? JSONSerialization.data(withJSONObject: history),
+        (try? out.write(to: file, options: .atomic)) != nil
+      else { return false }
+      return true
     }
   }
 
@@ -165,13 +188,13 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   }
 
   private func isRecording() -> Bool {
-    guard let flag = recordingFile else { return false }
+    guard !off, let flag = recordingFile else { return false }
     return fm.fileExists(atPath: flag.path)
   }
 
   /// When recording was switched on, epoch milliseconds; nil when it is off.
   private func recordingSince() -> Double? {
-    guard let flag = recordingFile, let data = fm.contents(atPath: flag.path) else { return nil }
+    guard !off, let flag = recordingFile, let data = fm.contents(atPath: flag.path) else { return nil }
     return Double(String(data: data, encoding: .utf8) ?? "") ?? 0
   }
 
@@ -233,11 +256,13 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
         // A payload that ended before recording was switched on is about a process without consent.
         if end < since { continue }
         let keep = { (report: [String: Any], json: Data, occurrence: String) in
-          // Only a report whose process wrote context, by its ID, at or before the payload ended
-          // is known to have had consent when it happened. The slack allows only for clocks in
-          // telling the process apart from an earlier one with its ID.
-          guard let pid = report["pid"] as? Int,
-            consented[pid]?.contains(where: { $0.start <= end + Self.slackMillis && $0.at <= end }) == true
+          // The report may have happened anywhere in its payload's window, so only one whose
+          // process, by its ID, wrote context at or before the window began is known to have had
+          // consent for all of it. The process is the latest with that ID to start before the
+          // end; the slack allows only for clocks in telling it from an earlier one.
+          guard let pid = report["pid"] as? Int, let entries = consented[pid],
+            let start = entries.map({ $0.start }).filter({ $0 <= end + Self.slackMillis }).max(),
+            entries.contains(where: { $0.start == start && $0.at <= begin })
           else { return }
           self.write(report, json: json, occurrence: occurrence, in: dir, skipping: acknowledged)
         }

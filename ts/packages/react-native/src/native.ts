@@ -7,8 +7,8 @@
  *
  * The lookup reads globalThis.expo.modules, the object Expo's requireOptionalNativeModule returns,
  * so this file imports neither expo-modules-core nor react-native. A module of another ABI version
- * is ignored. Every call is guarded: a native failure becomes undefined or an empty list, never a
- * throw into the app. The two reads and setRecording are async functions, so the module reads and
+ * is ignored. Every call but setRecording is guarded: a native failure becomes undefined, false
+ * or an empty list, never a throw into the app. setRecording rejects, so a failed cleanup is known. The two reads and setRecording are async functions, so the module reads and
  * deletes its files off the JavaScript thread, and a caller can wait for the deletion.
  */
 import { diag } from "@opentelemetry/api";
@@ -92,11 +92,15 @@ export interface Libo11yNative {
   /**
    * Whether the module keeps MetricKit reports: on while RUM records under consent. Off also
    * deletes the reports and the context history it holds. Resolves once the module did, off the
-   * JavaScript thread. Never rejects.
+   * JavaScript thread. Rejects when it could not: off then still stops the module recording in
+   * this process, and a later off (a denied start, a revoke) deletes again.
    */
   setRecording(on: boolean): Promise<void>;
-  /** Appends one context entry; the module adds the process ID and start and keeps the last 64. */
-  recordContext(entry: NativeContextEntry): void;
+  /**
+   * Appends one context entry; the module adds the process ID and start and keeps the last 64.
+   * Resolves true once it kept it, false when it did not, as while recording is off.
+   */
+  recordContext(entry: NativeContextEntry): Promise<boolean>;
   /** The context history. The module reads it off the JavaScript thread. */
   contextHistory(): Promise<NativeContextEntry[]>;
   /**
@@ -109,15 +113,15 @@ export interface Libo11yNative {
 }
 
 /**
- * The module's raw JavaScript interface: JSON strings in and out. The reads and setRecording are
- * async functions.
+ * The module's raw JavaScript interface: JSON strings in and out. The reads, setRecording and
+ * recordContext are async functions.
  */
 interface RawModule {
   abi(): unknown;
   processStart(): unknown;
   prewarmed(): unknown;
   setRecording(on: boolean): unknown;
-  recordContext(json: string): void;
+  recordContext(json: string): unknown;
   contextHistory(): unknown;
   pendingDiagnostics(): unknown;
   acknowledgeDiagnostics(ids: string[]): void;
@@ -237,13 +241,16 @@ function bridge(m: RawModule): Libo11yNative {
     prewarmed() {
       return guard("prewarmed", false, () => m.prewarmed() === true);
     },
-    setRecording(on) {
-      return guardAsync("setRecording", undefined, async () => {
-        await m.setRecording(on);
-      });
+    async setRecording(on) {
+      // Not guarded: a cleanup the module could not do is the caller's to know.
+      await m.setRecording(on);
     },
     recordContext(entry) {
-      guard("recordContext", undefined, () => m.recordContext(JSON.stringify(entry)));
+      return guardAsync(
+        "recordContext",
+        false,
+        async () => (await m.recordContext(JSON.stringify(entry))) === true,
+      );
     },
     contextHistory() {
       return guardAsync("contextHistory", [], async () =>

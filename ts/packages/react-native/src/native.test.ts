@@ -121,12 +121,12 @@ test("the reads are the module's async functions, which run off the JavaScript t
   assert.deepEqual(await rejects?.pendingDiagnostics(), []);
 });
 
-test("calls pass through, as JSON where the module takes strings", () => {
+test("calls pass through, as JSON where the module takes strings", async () => {
   const raw = fakeNativeModule();
   const native = libo11yNativeFrom(raw);
   assert.ok(native);
-  native.setRecording(true);
-  native.recordContext({
+  await native.setRecording(true);
+  await native.recordContext({
     at: 5,
     sessionId: "s",
     viewId: "v",
@@ -160,9 +160,17 @@ test("a module that throws or returns garbage never throws into the app", async 
   assert.ok(native);
   assert.equal(native.processStart(), undefined);
   assert.equal(native.prewarmed(), false);
-  assert.doesNotThrow(() => native.setRecording(false));
-  assert.doesNotThrow(() =>
-    native.recordContext({ at: 1, sessionId: "s", viewId: "v", viewName: "/", viewKind: "screen", seq: 0 }),
+  await assert.rejects(native.setRecording(false), /native failure/, "a failed cleanup is surfaced");
+  assert.equal(
+    await native.recordContext({
+      at: 1,
+      sessionId: "s",
+      viewId: "v",
+      viewName: "/",
+      viewKind: "screen",
+      seq: 0,
+    }),
+    false,
   );
   assert.deepEqual(await native.contextHistory(), []);
   assert.deepEqual(await native.pendingDiagnostics(), []);
@@ -189,4 +197,15 @@ test("prewarmed passes through, and a module that cannot say is not prewarmed", 
     },
   });
   assert.equal(broken?.prewarmed(), false);
+});
+
+test("recordContext says whether the module kept the entry: not while recording is off", async () => {
+  const raw = fakeNativeModule();
+  const native = libo11yNativeFrom(raw);
+  assert.ok(native);
+  const e = { at: 1, sessionId: "s", viewId: "v", viewName: "/", viewKind: "screen", seq: 0 };
+  assert.equal(await native.recordContext(e), false);
+  await native.setRecording(true);
+  assert.equal(await native.recordContext(e), true);
+  assert.equal(raw.history.length, 1);
 });

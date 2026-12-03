@@ -171,13 +171,14 @@ test("a crash's stack keeps MetricKit's order, the crashed frame first", () => {
   assert.match(nativeStack(TREE).lines[0] ?? "", /\+ 5284$/);
 });
 
+/** A crash report whose payload window is its end alone, unless over says otherwise. */
 const crash = (over: Partial<NativeDiagnostic> = {}): NativeDiagnostic => ({
   id: "d1",
   kind: "crash",
-  begin: 1_000,
   end: 2_000,
   callStackTree: TREE,
   ...over,
+  begin: over.begin ?? over.end ?? 2_000,
 });
 
 test("a crash is described by its Objective-C exception, else its Mach exception, else its signal", () => {
@@ -291,9 +292,21 @@ test("a report maps to the context at or before its end, not a screen opened jus
     entry({ at: 1_601_000, pid: 50, processStart: 990_000, viewId: "opened-after" }),
   ];
   assert.equal(
-    attributeReport({ id: "h", kind: "hang", begin: 0, end: 1_600_000, pid: 50 }, history, 9_000_000)?.viewId,
+    attributeReport({ id: "h", kind: "hang", begin: 1_200_000, end: 1_600_000, pid: 50 }, history, 9_000_000)
+      ?.viewId,
     "hung",
   );
+});
+
+test("a report whose window starts before its process's first context is not attributed", () => {
+  const history = [
+    entry({ at: 1_000_000, pid: 50, processStart: 990_000, viewId: "granted" }),
+    entry({ at: 1_100_000, pid: 50, processStart: 990_000, viewId: "later" }),
+  ];
+  const at = (begin: number) =>
+    attributeReport({ id: "h", kind: "hang", begin, end: 1_200_000, pid: 50 }, history, 9_000_000)?.viewId;
+  assert.equal(at(995_000), undefined, "the window crosses the grant: the hang may predate consent");
+  assert.equal(at(1_000_000), "later", "consent covered the whole window");
 });
 
 test("a report without a process ID maps to nothing; a hang may be the current process's", () => {
@@ -304,7 +317,7 @@ test("a report without a process ID maps to nothing; a hang may be the current p
   ];
   assert.equal(attributeReport(crash({ end: 600_000 }), history, 9_000_000), undefined);
   const hang = (end: number) =>
-    attributeReport({ id: "h", kind: "hang", begin: 0, end, pid: 99 }, history, 9_000_000)?.viewId;
+    attributeReport({ id: "h", kind: "hang", begin: 9_100_000, end, pid: 99 }, history, 9_000_000)?.viewId;
   assert.equal(hang(9_150_000), "current");
   assert.equal(hang(9_300_000), "current", "a late entry names no context");
 });
@@ -610,7 +623,7 @@ test("the same view's two late reports get consecutive seqs", async () => {
   raw.diagnostics.push({
     id: "h",
     kind: "hang",
-    begin: 0,
+    begin: TIME_ORIGIN - 40_000,
     end: TIME_ORIGIN - 40_000,
     pid: 40,
     hangSeconds: 3,
@@ -671,8 +684,8 @@ test("a hang this process reports while it runs counts in the screen it happened
   raw.diagnostics.push({
     id: "h-now",
     kind: "hang",
-    begin: TIME_ORIGIN,
-    end: TIME_ORIGIN + 1_000,
+    begin: written.at,
+    end: written.at + 1_000,
     pid: 99,
     hangSeconds: 2,
     callStackTree: HANG_TREE,
@@ -943,4 +956,92 @@ test("a revoke returns once the module deleted what it holds", async () => {
   await h.telemetry.consent.revoke();
   assert.equal(raw.recording, false);
   assert.deepEqual(raw.history, []);
+});
+
+test("a first grant enables the module before it writes the context", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const enable = raw.setRecording.bind(raw);
+  // Expo dispatches the enable a moment later than a write that follows it.
+  raw.setRecording = (on) =>
+    new Promise<void>((resolve) =>
+      setTimeout(() => {
+        enable(on);
+        resolve();
+      }, 20),
+    );
+  const write = raw.recordContext.bind(raw);
+  let refused = 0;
+  raw.recordContext = (json) => {
+    const kept = write(json);
+    if (kept === false) refused++;
+    return kept;
+  };
+  const h = await start(raw, "pending");
+  await h.idle();
+  h.telemetry.consent.grant();
+  await new Promise((r) => setTimeout(r, 50));
+  pollNow();
+  await h.idle();
+  assert.ok(raw.history.length > 0, "the first screen's context was lost");
+  assert.equal(refused, 0, "a context was written before the module was enabled");
+});
+
+test("a context write the module refused is written again", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const write = raw.recordContext.bind(raw);
+  let refuse = true;
+  raw.recordContext = (json) => (refuse ? false : write(json));
+  const h = await start(raw);
+  await h.idle();
+  refuse = false;
+  pollNow();
+  await h.idle();
+  assert.ok(raw.history.length > 0, "the refused context was cached as written");
+});
+
+test("a failed logs flush counts the report again on the next poll", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const { h } = await startWithOld(raw);
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  const send = h.transport.send.bind(h.transport);
+  let failLogs = true;
+  h.transport.send = async (req) => {
+    if (req.signal === "logs" && failLogs) {
+      failLogs = false;
+      h.transport.requests.push(req);
+      return { kind: "fatal", reason: "test" };
+    }
+    return send(req);
+  };
+  pollNow();
+  await h.idle();
+  assert.equal(raw.diagnostics.length, 1, "acknowledged after a failed flush");
+  pollNow();
+  await h.idle();
+  assert.deepEqual(raw.diagnostics, []);
+  const late = h.events("o11y.rum.view.summary").filter((s) => s["o11y.rum.view.id"] === "v-old");
+  assert.equal(late.length, 2, "the summary was not sent again after the failed flush");
+});
+
+test("a cleanup the module could not finish still stops it, and a later denied start deletes again", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const set = raw.setRecording.bind(raw);
+  let broken = true;
+  raw.setRecording = (on) => {
+    if (on || !broken) return set(on);
+    // The module stops recording in this process, but deleting its files failed.
+    raw.recording = false;
+    throw new Error("could not delete");
+  };
+  const { h } = await startWithOld(raw);
+  await h.telemetry.consent.revoke();
+  await h.idle();
+  assert.equal(raw.recording, false);
+  assert.ok(raw.history.length > 0, "the injected failure left the history");
+  await h.telemetry.shutdown();
+  open = undefined;
+  broken = false;
+  later = [];
+  await start(raw, "denied" as "pending");
+  assert.deepEqual(raw.history, [], "the next start did not delete again");
 });

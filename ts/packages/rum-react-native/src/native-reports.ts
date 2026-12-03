@@ -4,7 +4,7 @@
  * MetricKit reports a crash, or a hang, to the app on a later launch, and a hang sometimes while
  * its process still runs. The native module keeps a report on disk only while RUM records under
  * consent (setRecording), and only when it names its process (iOS 17 and later) and that process
- * wrote context under consent by the time the report's payload ended. This file turns each report
+ * wrote context under consent by the time the report's payload began. This file turns each report
  * into one o11y.rum.error record and acknowledges it once the pipeline took the record and a flush
  * exported it, or once it decided to drop it. A report tried again is counted once.
  *
@@ -140,9 +140,10 @@ export function describeDiagnostic(d: NativeDiagnostic): DescribedDiagnostic {
 /**
  * The context a report happened in: the last entry its own process wrote at or before the
  * report's payload ended, by process ID. A process ID is reused, so the process is the latest one
- * with that ID that started before the end; only that choice allows for clock slack. A report
- * without a process ID, or whose process wrote nothing by then, maps to nothing: nothing shows
- * that process recorded under consent when it happened. A crash is never about the current
+ * with that ID that started before the end; only that choice allows for clock slack. The report
+ * may have happened anywhere from the payload's begin to its end, so the process must have written
+ * an entry at or before the begin: consent covered the whole window. A report without a process
+ * ID, or whose window starts before its process's first entry, maps to nothing. A crash is never about the current
  * process (currentStart); a hang may be. Late entries name no context.
  */
 export function attributeReport(
@@ -164,6 +165,9 @@ export function attributeReport(
   );
   const start = starts.length === 0 ? undefined : Math.max(...starts);
   const proc = start === undefined ? own : own.filter((e) => e.processStart === start);
+  // The report may have happened anywhere in its payload's window, so the process must have
+  // recorded under consent from before the window began.
+  if (!proc.some((e) => e.at <= d.begin)) return undefined;
   return latest(proc.filter((e) => e.at <= d.end));
 }
 
@@ -213,10 +217,12 @@ export interface NativeReports {
 export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): NativeReports {
   const { native } = deps;
   const currentStart = native.processStart();
-  void native.setRecording(true);
+  // The module keeps nothing written before it is enabled, so nothing is written until it is.
+  let enabled = false;
 
   let last = "";
   const write = (fatal = false): void => {
+    if (!enabled) return;
     const s = rt.session.current();
     const v = rt.views.current();
     if (s === undefined || v === undefined) return;
@@ -235,17 +241,25 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
     const key = JSON.stringify(fields);
     if (key === last && !fatal) return;
     last = key;
-    native.recordContext({ at: rt.timeOrigin + rt.now(), ...fields, ...(fatal ? { fatal: true } : {}) });
+    void native
+      .recordContext({ at: rt.timeOrigin + rt.now(), ...fields, ...(fatal ? { fatal: true } : {}) })
+      .then((kept) => {
+        // A write the module refused is not the context it holds: write it again next time.
+        if (!kept && last === key) last = "";
+      });
   };
 
   /** The next seq of each earlier view this launch sent a late summary for. */
   const lateSeq = new Map<string, number>();
+  /** The seq each report's late summary had, so a report tried again reuses it. */
+  const seqOf = new Map<string, number>();
   /**
    * Records one report. False when it is dropped on purpose; a throw, as when the pipeline did not
-   * take the record, leaves it for the next poll. Its count is made once: a late entry names the
-   * report, and a report tried again after one is not counted again.
+   * take the record, leaves it for the next poll. Otherwise it returns what marks the report
+   * counted: a late entry naming it, written only once a flush exported its summary. A report
+   * tried again after the mark is not counted again; one tried again after a failed flush is.
    */
-  const record = (d: NativeDiagnostic, history: readonly NativeContextEntry[]): boolean => {
+  const record = (d: NativeDiagnostic, history: readonly NativeContextEntry[]): false | (() => void) => {
     const entry = attributeReport(d, history, currentStart);
     // No process ID, or one with no context: nothing shows that process recorded under consent.
     if (entry === undefined) return false;
@@ -285,31 +299,35 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       time,
     );
     if (!taken) throw new Error("the record did not reach the log export");
-    if (history.some((e) => e.late === true && e.report === d.id)) return true;
+    if (history.some((e) => e.late === true && e.report === d.id)) return () => {};
     const key = `errors.${described.source}` as const;
     const view = { viewId: entry.viewId, viewName: entry.viewName, viewKind: entry.viewKind };
-    // A hang of this process in the screen still current counts in that screen's own summary.
+    const mark = (seq: number) => () =>
+      void native.recordContext({
+        at: now,
+        sessionId: entry.sessionId,
+        ...view,
+        seq,
+        late: true,
+        report: d.id,
+      });
+    // A hang of this process in the screen still current counts in that screen's own summary,
+    // sent now so the flush that follows exports it.
     if (entry.processStart === currentStart && entry.viewId === rt.views.current()?.id) {
       rt.summary.count(key);
-      const seq = rt.summary.nextSeq(entry.viewId) ?? 0;
-      native.recordContext({ at: now, sessionId: entry.sessionId, ...view, seq, late: true, report: d.id });
-      return true;
+      rt.summary.flush();
+      return mark(rt.summary.nextSeq(entry.viewId) ?? 0);
     }
     // The view's latest seq: its process's entries, a late summary a launch sent, and this
     // process's own count when the view is one of its own.
     const written = history
       .filter((e) => e.viewId === entry.viewId && (e.processStart === entry.processStart || e.late === true))
       .reduce((m, e) => Math.max(m, e.seq), entry.seq);
-    const seq = Math.max(written, lateSeq.get(entry.viewId) ?? 0, rt.summary.nextSeq(entry.viewId) ?? 0);
-    lateSeq.set(entry.viewId, seq + 1);
-    native.recordContext({
-      at: now,
-      sessionId: entry.sessionId,
-      ...view,
-      seq: seq + 1,
-      late: true,
-      report: d.id,
-    });
+    const seq =
+      seqOf.get(d.id) ??
+      Math.max(written, lateSeq.get(entry.viewId) ?? 0, rt.summary.nextSeq(entry.viewId) ?? 0);
+    seqOf.set(d.id, seq);
+    lateSeq.set(entry.viewId, Math.max(lateSeq.get(entry.viewId) ?? 0, seq + 1));
     rt.summary.late(
       {
         id: entry.viewId,
@@ -320,7 +338,7 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       seq,
       key,
     );
-    return true;
+    return mark(seq + 1);
   };
 
   let stopped = false;
@@ -336,21 +354,28 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       if (stopped) return;
       const dropped: string[] = [];
       const recorded: string[] = [];
+      const marks: (() => void)[] = [];
       for (const d of pending) {
         try {
-          (record(d, history) ? recorded : dropped).push(d.id);
+          const mark = record(d, history);
+          if (mark === false) dropped.push(d.id);
+          else {
+            recorded.push(d.id);
+            marks.push(mark);
+          }
         } catch (err) {
           // Kept for the next poll.
           diag.warn("o11y: rum: recording a native report failed", err);
         }
       }
-      // A recorded report is acknowledged once its record reached delivery or its retry queue,
-      // so a crash before the export does not lose it.
+      // A recorded report is marked counted and acknowledged once a flush exported its record and
+      // summary to delivery or its retry queue, so a crash before the export does not lose it.
       let delivered = recorded.length > 0;
       if (delivered) {
         const report = await rt.telemetry.forceFlush();
         delivered = !report.errors.some((e) => e.signal === "logs" || e.signal === "lifecycle");
       }
+      if (delivered) for (const mark of marks) mark();
       native.acknowledgeDiagnostics(delivered ? [...dropped, ...recorded] : dropped);
     } catch (err) {
       diag.warn("o11y: rum: reading native reports failed", err);
@@ -376,7 +401,14 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
   for (const [i, ms] of delays.entries()) {
     later(ms, i === delays.length - 1 ? repeat : () => void poll());
   }
-  write();
+  native.setRecording(true).then(
+    () => {
+      if (stopped) return;
+      enabled = true;
+      write();
+    },
+    (err: unknown) => diag.warn("o11y: rum: the native module could not start recording", err),
+  );
   const offViews = rt.views.subscribe((e) => {
     if (e.type === "start" || e.type === "rename") write();
   });
@@ -402,7 +434,13 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       // A revoke closes the gate before the collectors stop: the module stops keeping reports and
       // deletes what it holds. A shutdown or remote configuration leaves it recording; errors()'s
       // clear switches it off on a revoke or a denied start when the collector is not running.
-      if (!rt.gate.recording()) void native.setRecording(false);
+      if (!rt.gate.recording()) {
+        native
+          .setRecording(false)
+          .catch((err: unknown) =>
+            diag.warn("o11y: rum: the native module could not delete what it holds", err),
+          );
+      }
     },
     fatal() {
       if (!stopped) write(true);
