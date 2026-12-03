@@ -55,6 +55,11 @@ type sinkRejectError struct {
 	retryable  bool
 	retryAfter time.Duration
 	grpcCode   codes.Code
+	// content marks a collector that refused the request's content
+	// (HTTP 400, 413 or 422, gRPC InvalidArgument or a message over its
+	// size limit), as opposed to failing for its own reasons. Only such a
+	// rejection of a shared export is worth resending request by request.
+	content bool
 }
 
 func (e *sinkRejectError) Error() string { return e.msg }

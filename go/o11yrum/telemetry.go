@@ -102,6 +102,9 @@ type telemetry struct {
 	tracer    trace.Tracer
 	stageDur  metric.Float64Histogram
 	batchSize metric.Int64Histogram
+	// Group commit: requests per collector export, and the export's time.
+	sinkGroupRequests metric.Int64Histogram
+	sinkGroupDuration metric.Float64Histogram
 	// Options the ingest path reuses, from prepare.
 	stages      map[stageKey]stageOpts
 	ingestStart map[Signal]trace.SpanStartOption
@@ -194,8 +197,31 @@ func newTelemetry(mp metric.MeterProvider, log *slog.Logger) *telemetry {
 		metric.WithDescription("Size of one decoded OTLP request body after decompression, by signal and encoding.")); !check("o11yrum.batch.size", err) {
 		t.batchSize, _ = fallback.Int64Histogram("o11yrum.batch.size")
 	}
+	if t.sinkGroupRequests, err = m.Int64Histogram("o11yrum.sink.batch.requests", metric.WithUnit("{request}"),
+		metric.WithExplicitBucketBoundaries(1, 2, 4, 8, 16, 32, 64, 128, 256, 512),
+		metric.WithDescription("Requests one group-commit export to a sink carried, by sink and signal.")); !check("o11yrum.sink.batch.requests", err) {
+		t.sinkGroupRequests, _ = fallback.Int64Histogram("o11yrum.sink.batch.requests")
+	}
+	if t.sinkGroupDuration, err = m.Float64Histogram("o11yrum.sink.batch.duration", metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(stageBuckets...),
+		metric.WithDescription("Time one group-commit export to a sink took, by sink, signal and outcome.")); !check("o11yrum.sink.batch.duration", err) {
+		t.sinkGroupDuration, _ = fallback.Float64Histogram("o11yrum.sink.batch.duration")
+	}
 	t.prepare()
 	return t
+}
+
+// sinkGroup records one group-commit export of sink.
+func (t *telemetry) sinkGroup(sink string, sig Signal, requests int, took time.Duration, err error) {
+	outcome := sinkOK
+	if err != nil {
+		outcome = sinkError
+	}
+	ctx := context.Background()
+	t.sinkGroupRequests.Record(ctx, int64(requests), metric.WithAttributes(
+		attribute.String(telSink, sink), attribute.String(telSignal, string(sig))))
+	t.sinkGroupDuration.Record(ctx, took.Seconds(), metric.WithAttributes(
+		attribute.String(telSink, sink), attribute.String(telSignal, string(sig)), attribute.String(telOutcome, outcome)))
 }
 
 // withTracer has the telemetry start its spans on tp. A nil tp keeps the

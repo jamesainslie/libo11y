@@ -44,7 +44,7 @@ func Releases() []Release {
 	return []Release{
 		{Family: "spec", Tag: "spec/v1.4.0", Version: "1.4.0", SpecVersion: "1.4.0", Status: "released"},
 		{Family: "go", Tag: "go/v0.6.0", Version: "0.6.0", SpecVersion: "1.4.0", Status: "released"},
-		{Family: "go/o11yrum", Tag: "go/o11yrum/v0.7.1", Version: "0.7.1", SpecVersion: "1.4.0", Status: "released"},
+		{Family: "go/o11yrum", Tag: "go/o11yrum/v0.8.0", Version: "0.8.0", SpecVersion: "1.4.0", Status: "released"},
 		{Family: "ts", Tag: "ts/v0.4.0", Version: "0.4.0", SpecVersion: "1.3.0", Status: "released"},
 		{Family: "rust", Tag: "rust/v0.1.0", Version: "0.1.0", SpecVersion: "1.2.0", Status: "released"},
 		{Family: "python", Tag: "python/v0.1.0", Version: "0.1.0", SpecVersion: "1.2.0", Status: "released"},
@@ -82,7 +82,7 @@ func Catalog() []Entry {
 				{Name: "github.com/libo11y/libo11y/go/o11ygin", Product: "core", Version: "0.6.0", SpecVersion: "1.4.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11ygin@v0.6.0", Notes: "Gin middleware"},
 				{Name: "github.com/libo11y/libo11y/go/o11yconnect", Product: "core", Version: "0.6.0", SpecVersion: "1.4.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11yconnect@v0.6.0", Notes: "Connect RPC interceptors"},
 				{Name: "github.com/libo11y/libo11y/go/o11ysql", Product: "core", Version: "0.6.0", SpecVersion: "1.4.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11ysql@v0.6.0", Notes: "database/sql connector wrapper"},
-				{Name: "github.com/libo11y/libo11y/go/o11yrum", Product: "gateway", Version: "0.7.1", SpecVersion: "1.4.0", Registry: "go", Install: "go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.6.0", Notes: "RUM gateway library, CLI and container ghcr.io/libo11y/o11yrum-gateway:0.6.0"},
+				{Name: "github.com/libo11y/libo11y/go/o11yrum", Product: "gateway", Version: "0.8.0", SpecVersion: "1.4.0", Registry: "go", Install: "go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.6.0", Notes: "RUM gateway library, CLI and container ghcr.io/libo11y/o11yrum-gateway:0.6.0"},
 			},
 		},
 		{
