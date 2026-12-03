@@ -185,3 +185,22 @@ test("late sends one summary of a view an earlier process showed, with only the 
   // The current view is untouched: its first summary is still seq 0.
   assert.equal(acc.nextSeq("v0"), 0);
 });
+
+test("late and flush say whether the pipeline took the summaries", () => {
+  let take = false;
+  const acc = createSummaryAccumulator({
+    platform: "web",
+    emit: () => take,
+    now: () => 0,
+    visible: () => true,
+  });
+  acc.open(V0);
+  acc.count("errors.crash");
+  assert.equal(acc.flush(), false);
+  assert.equal(acc.late(V0, 3, "errors.hang"), false);
+  take = true;
+  acc.count("errors.crash");
+  assert.equal(acc.flush(), true);
+  assert.equal(acc.flush(), true, "nothing to send is nothing refused");
+  assert.equal(acc.late(V0, 4, "errors.hang"), true);
+});

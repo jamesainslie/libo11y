@@ -454,7 +454,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
   const shown = lifecycle.visible;
   const summary = createSummaryAccumulator({
     platform,
-    emit: (attrs) => telemetry?.event(EVENT_RUM_VIEW_SUMMARY, attrs),
+    emit: (attrs) => telemetry?.event(EVENT_RUM_VIEW_SUMMARY, attrs) ?? false,
     now: deps.perfNow,
     visible: shown,
     context: () => {

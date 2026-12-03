@@ -379,8 +379,8 @@ export function setupRum(options?: RumSetupOptions): Promise<RumTelemetry>;
 export interface SummaryAccumulator {
     close(viewId: string): void;
     count(key: SummaryCountKey, n?: number): void;
-    flush(): void;
-    late(view: SummaryView, seq: number, key: SummaryCountKey): void;
+    flush(): boolean;
+    late(view: SummaryView, seq: number, key: SummaryCountKey): boolean;
     nextSeq(viewId: string): number | undefined;
     open(view: SummaryView): void;
     pin(viewId: string, pinned: boolean): void;

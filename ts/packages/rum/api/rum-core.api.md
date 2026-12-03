@@ -797,8 +797,8 @@ export function stripQuery(href: string, allow: ReadonlySet<string>): string;
 export interface SummaryAccumulator {
     close(viewId: string): void;
     count(key: SummaryCountKey, n?: number): void;
-    flush(): void;
-    late(view: SummaryView, seq: number, key: SummaryCountKey): void;
+    flush(): boolean;
+    late(view: SummaryView, seq: number, key: SummaryCountKey): boolean;
     nextSeq(viewId: string): number | undefined;
     open(view: SummaryView): void;
     pin(viewId: string, pinned: boolean): void;
@@ -819,7 +819,7 @@ export function summaryCountKey(key: SummaryCountKey): string;
 // @public (undocumented)
 export interface SummaryOptions {
     readonly context?: () => Readonly<Record<string, string | number>>;
-    readonly emit: (attrs: Record<string, string | number>) => void;
+    readonly emit: (attrs: Record<string, string | number>) => unknown;
     readonly now: () => number;
     readonly origin?: () => Readonly<Record<string, string | number>>;
     // (undocumented)

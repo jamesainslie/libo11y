@@ -26,8 +26,8 @@ const MAX_CLOSED = 10;
 
 export interface SummaryOptions {
   readonly platform: RUMPlatform;
-  /** Emits one o11y.rum.view.summary record with these attributes. */
-  readonly emit: (attrs: Record<string, string | number>) => void;
+  /** Emits one o11y.rum.view.summary record with these attributes; false when it was not taken. */
+  readonly emit: (attrs: Record<string, string | number>) => unknown;
   /** performance.now(). */
   readonly now: () => number;
   /** Whether the page is visible now. */
@@ -67,9 +67,10 @@ export function createSummaryAccumulator(opts: SummaryOptions): SummaryAccumulat
   };
   const pending = (t: Tracked): boolean =>
     t.seq === 0 || t.counts.size > 0 || t.vitals.size > 0 || t.visibleMillis > 0;
-  const send = (t: Tracked): void => {
+  /** Sends t's summary when it has unsent data; false when the pipeline did not take it. */
+  const send = (t: Tracked): boolean => {
     accrue(t);
-    if (!pending(t)) return;
+    if (!pending(t)) return true;
     const attrs: Record<string, string | number> = {
       ...opts.context?.(),
       ...t.origin,
@@ -90,7 +91,7 @@ export function createSummaryAccumulator(opts: SummaryOptions): SummaryAccumulat
     t.counts = new Map();
     t.vitals = new Map();
     t.visibleMillis = 0;
-    opts.emit(attrs);
+    return opts.emit(attrs) !== false;
   };
   const prune = (): void => {
     const closed = [...tracked.values()].filter((t) => !t.open && !t.pinned);
@@ -149,8 +150,10 @@ export function createSummaryAccumulator(opts: SummaryOptions): SummaryAccumulat
       }
     },
     flush() {
-      for (const t of tracked.values()) send(t);
+      let taken = true;
+      for (const t of tracked.values()) taken = send(t) && taken;
       prune();
+      return taken;
     },
     reset() {
       tracked.clear();
@@ -160,16 +163,18 @@ export function createSummaryAccumulator(opts: SummaryOptions): SummaryAccumulat
       return tracked.get(viewId)?.seq;
     },
     late(view, seq, key) {
-      opts.emit({
-        [ATTR_RUM_PLATFORM]: opts.platform,
-        [ATTR_RUM_VIEW_ID]: view.id,
-        [ATTR_RUM_VIEW_NAME]: view.name,
-        [ATTR_RUM_VIEW_KIND]: view.kind,
-        [ATTR_SESSION_ID]: view.sessionId,
-        [ATTR_RUM_SUMMARY_SEQ]: seq,
-        [ATTR_RUM_SUMMARY_TIME_ON_VIEW]: 0,
-        [summaryCountKey(key)]: 1,
-      });
+      return (
+        opts.emit({
+          [ATTR_RUM_PLATFORM]: opts.platform,
+          [ATTR_RUM_VIEW_ID]: view.id,
+          [ATTR_RUM_VIEW_NAME]: view.name,
+          [ATTR_RUM_VIEW_KIND]: view.kind,
+          [ATTR_SESSION_ID]: view.sessionId,
+          [ATTR_RUM_SUMMARY_SEQ]: seq,
+          [ATTR_RUM_SUMMARY_TIME_ON_VIEW]: 0,
+          [summaryCountKey(key)]: 1,
+        }) !== false
+      );
     },
   };
 }
