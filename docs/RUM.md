@@ -80,16 +80,14 @@ Release milestones for the packages in the table above:
   process start for `app_load` (see [Native crashes and hangs](#native-crashes-and-hangs)).
   Android native crashes and ANRs are not recorded yet.
 - `@libo11y/rum-expo-router`, the Expo Router adapter for
-  `@libo11y/rum-react-native`, first shipped in `ts/v0.6.0` as a preview. It
-  is new to npm, so it installs from its tarball on the GitHub Release until
-  its first manual npm publish.
+  `@libo11y/rum-react-native`, first shipped in `ts/v0.6.0` as a preview.
 
-All other shipped browser, extension, replay, source-map, and React Native
+All shipped browser, extension, replay, source-map, and React Native
 packages (`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
 `@libo11y/rum-connect`, `@libo11y/sourcemaps`, `@libo11y/rum-replay`,
-`@libo11y/react-native` and `@libo11y/rum-react-native`) are published on
-npm at `0.6.0` and also attached as tarballs to the `ts/v0.6.0` GitHub
-Release.
+`@libo11y/react-native`, `@libo11y/rum-react-native` and
+`@libo11y/rum-expo-router`) are published on npm at `0.7.0` and also
+attached as tarballs to the `ts/v0.7.0` GitHub Release.
 
 ## Data model
 

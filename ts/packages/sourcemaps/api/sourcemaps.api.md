@@ -104,6 +104,6 @@ export interface UploadOptions {
 export function uploadSourceMaps(options: UploadOptions): Promise<UploadedMap[]>;
 
 // @public
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 
 ```

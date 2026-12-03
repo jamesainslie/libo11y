@@ -138,7 +138,7 @@ telemetry.consent.grant();
 token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
 `@libo11y/sourcemaps` install directly from npm (and are also attached as
 tarballs to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 The gateway installs with `go install` or as the
 `ghcr.io/libo11y/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
@@ -218,7 +218,7 @@ Grafana, provision them, or install the whole pack with kustomize from the
 
 The latest Go release, `go/v0.6.0`, implements spec 1.4.0 and stamps that
 version's schema URL on every resource. The TypeScript packages at
-`ts/v0.6.0` implement spec 1.3.0.
+`ts/v0.7.0` implement spec 1.4.0 too.
 
 ## Quick start (Go)
 
@@ -300,7 +300,7 @@ npm install @libo11y/rum-connect
 npm install @libo11y/rum-replay      # session replay for RUM
 npm install @libo11y/react-native    # React Native apps (preview)
 npm install @libo11y/rum-react-native # RUM for React Native apps (preview)
-npm install https://github.com/libo11y/libo11y/releases/download/ts/v0.6.0/libo11y-rum-expo-router-0.6.0.tgz # Expo Router screen names (preview, not on npm yet)
+npm install @libo11y/rum-expo-router  # Expo Router screen names for React Native RUM (preview)
 npm install --save-dev @libo11y/sourcemaps # uploads source maps to the RUM gateway
 ```
 
@@ -317,11 +317,9 @@ is a preview whose API can change in a minor release. `@libo11y/rum-react-native
 RUM for React Native apps over `@libo11y/react-native`, and
 `@libo11y/rum-expo-router`, the Expo Router adapter for it, are previews
 that first ship in `ts/v0.6.0` (`ts/v0.5.0` was never published).
-Fourteen packages are published on npm at `0.6.0`, and all fifteen are
-attached as tarballs to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)
-(including `@libo11y/rum-expo-router`, which installs from there until its
-first manual npm publish).
+All fifteen packages are published on npm at `0.7.0` and attached as
+tarballs to the
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0).
 
 ## Quick start (TypeScript)
 
@@ -4598,7 +4596,7 @@ capabilities row by row. All three pass the full shared `conformance/` suite
 (instance-id, endpoint-sanitize, PII hash, and all 46 application registry
 cases).
 
-The matrix describes the latest releases: `go/v0.6.0`, `ts/v0.6.0`,
+The matrix describes the latest releases: `go/v0.6.0`, `ts/v0.7.0`,
 `zig/v0.2.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.2.0`.
 
 A status describes how a capability is designed and built. It does not say
@@ -5144,16 +5142,14 @@ Release milestones for the packages in the table above:
   process start for `app_load` (see [Native crashes and hangs](#native-crashes-and-hangs)).
   Android native crashes and ANRs are not recorded yet.
 - `@libo11y/rum-expo-router`, the Expo Router adapter for
-  `@libo11y/rum-react-native`, first shipped in `ts/v0.6.0` as a preview. It
-  is new to npm, so it installs from its tarball on the GitHub Release until
-  its first manual npm publish.
+  `@libo11y/rum-react-native`, first shipped in `ts/v0.6.0` as a preview.
 
-All other shipped browser, extension, replay, source-map, and React Native
+All shipped browser, extension, replay, source-map, and React Native
 packages (`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
 `@libo11y/rum-connect`, `@libo11y/sourcemaps`, `@libo11y/rum-replay`,
-`@libo11y/react-native` and `@libo11y/rum-react-native`) are published on
-npm at `0.6.0` and also attached as tarballs to the `ts/v0.6.0` GitHub
-Release.
+`@libo11y/react-native`, `@libo11y/rum-react-native` and
+`@libo11y/rum-expo-router`) are published on npm at `0.7.0` and also
+attached as tarballs to the `ts/v0.7.0` GitHub Release.
 
 ## Data model
 
@@ -6502,9 +6498,9 @@ Status: spec 1.4.0 is released. Its schema file is served at its schema
 URL, and the commit is tagged `spec/v1.4.0`. Spec 1.3.0 is tagged
 `spec/v1.3.0`, spec 1.2.0 is tagged `spec/v1.2.0`, spec 1.1.0 is tagged
 `spec/v1.1.0`, and spec 1.0.0 is tagged `spec/v1.0.0` together with
-`go/v0.1.0`. The Go modules implement spec 1.4.0 from `go/v0.6.0`. The TypeScript packages
-implement spec 1.3.0 from `ts/v0.3.0`, `ts/v0.4.0` included, and
-`ts/v0.2.1` implements spec 1.2.0.
+`go/v0.1.0`. The Go modules implement spec 1.4.0 from `go/v0.6.0`. The
+TypeScript packages implement spec 1.4.0 from `ts/v0.7.0` and spec 1.3.0
+from `ts/v0.3.0` to `ts/v0.6.0`, and `ts/v0.2.1` implements spec 1.2.0.
 
 ## 8. Enforcement layers
 
@@ -10148,12 +10144,10 @@ in `ts/v0.4.0`, and `@libo11y/rum-react-native` and
 `@libo11y/rum-expo-router` first ship in `ts/v0.6.0` (`ts/v0.5.0` was
 never published). `@libo11y/react-native`, `@libo11y/rum-react-native` and
 `@libo11y/rum-expo-router` are previews: their
-APIs can change in a minor release. Fourteen packages are published on npm
-at `0.6.0`, and all fifteen are attached as tarballs to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)
-(including `@libo11y/rum-expo-router`, which installs from there until its
-first manual npm publish).
-Every package implements spec 1.3.0.
+APIs can change in a minor release. All fifteen packages are published on
+npm at `0.7.0` and attached as tarballs to the
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0).
+Every package implements spec 1.4.0.
 [docs/PARITY.md](../docs/PARITY.md) compares every capability with Go.
 
 ## Install
@@ -10883,8 +10877,8 @@ over-the-air update running on an older binary gets.
 ## Status
 
 A preview. The package first ships in `ts/v0.4.0`, is published on npm at
-`0.6.0` (and attached as a tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)),
+`0.7.0` (and attached as a tarball to the
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)),
 and its API can change in a minor release:
 
 ```sh
@@ -10915,9 +10909,9 @@ and 2.x transports.
 ## Status
 
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.6.0` (also attached as a
+the same version, and is published on npm at `0.7.0` (also attached as a
 tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 
 ## Usage
 
@@ -11079,14 +11073,12 @@ in the app directory: groups such as `(tabs)` are left out, a trailing
 ## Status
 
 A preview. The package first ships in `ts/v0.6.0`, with
-`@libo11y/rum-react-native` at the same version. It is new to npm, so the
-release attaches it as a tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)
-until its first manual npm publish. Install it from the release until
-then:
+`@libo11y/rum-react-native` at the same version. It is published on npm at
+`0.7.0` (and attached as a tarball to the
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)):
 
 ```sh
-npm install @libo11y/rum-react-native https://github.com/libo11y/libo11y/releases/download/ts/v0.6.0/libo11y-rum-expo-router-0.6.0.tgz
+npm install @libo11y/rum-react-native @libo11y/rum-expo-router
 ```
 
 ---
@@ -11487,8 +11479,8 @@ every `onPress`, which would put RUM inside every press of the app.
 ## Status
 
 A preview. The package first ships in `ts/v0.6.0`, is published on npm at
-`0.6.0` (and attached as a tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)),
+`0.7.0` (and attached as a tarball to the
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)),
 and its API can change in a minor release. Errors, taps and the Expo
 Router adapter [`@libo11y/rum-expo-router`](../rum-expo-router) ship with
 it. Native crashes and hangs on iOS and the native app start come with
@@ -11516,9 +11508,9 @@ It needs React 18.3 or 19 as a peer dependency.
 ## Status
 
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.6.0` (also attached as a
+the same version, and is published on npm at `0.7.0` (also attached as a
 tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 
 ## Usage
 
@@ -11612,9 +11604,9 @@ npm install @libo11y/rum @libo11y/rum-replay
 ## Status
 
 The package first ships in `ts/v0.4.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.6.0` (also attached as a
+the same version, and is published on npm at `0.7.0` (also attached as a
 tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 
 The RUM gateway stores what it uploads from `go/o11yrum/v0.2.0` on, once
 an app enables replay; see
@@ -11834,9 +11826,9 @@ Its tests run against `@tanstack/router-core` 1.171 and
 ## Status
 
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.6.0` (also attached as a
+the same version, and is published on npm at `0.7.0` (also attached as a
 tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 
 ## Usage
 
@@ -11919,9 +11911,9 @@ npm install @libo11y/rum
 
 ## Status
 
-The package first ships in `ts/v0.3.0` and is published on npm at `0.6.0`
+The package first ships in `ts/v0.3.0` and is published on npm at `0.7.0`
 (also attached as a tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 
 The package has the core (sessions, consent, sampling, the retention
 buffer and view summaries), the `views()`, `actions()`, `errors()`,
@@ -12775,9 +12767,9 @@ fingerprint. It runs on Bun 1.3.13 and Node 24.
 npm install --save-dev @libo11y/sourcemaps
 ```
 
-The package first ships in `ts/v0.3.0` and is published on npm at `0.6.0`
+The package first ships in `ts/v0.3.0` and is published on npm at `0.7.0`
 (also attached as a tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 
 The gateway stores each map under the app's `service.name`, the release's
 `service.version`, the over-the-air update ID when there is one, and the

@@ -52,7 +52,7 @@ export function trackLaunch(ref: NavigationContainerRefLike): LaunchTracker;
 export function useExpoRouterRum(rum: Rum | undefined, options?: Pick<ExpoRouterOptions, "viewRendered">): void;
 
 // @public
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 
 // (No @packageDocumentation comment for this package)
 

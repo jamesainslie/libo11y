@@ -130,7 +130,7 @@ telemetry.consent.grant();
 token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
 `@libo11y/sourcemaps` install directly from npm (and are also attached as
 tarballs to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 The gateway installs with `go install` or as the
 `ghcr.io/libo11y/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
@@ -210,7 +210,7 @@ Grafana, provision them, or install the whole pack with kustomize from the
 
 The latest Go release, `go/v0.6.0`, implements spec 1.4.0 and stamps that
 version's schema URL on every resource. The TypeScript packages at
-`ts/v0.6.0` implement spec 1.3.0.
+`ts/v0.7.0` implement spec 1.4.0 too.
 
 ## Quick start (Go)
 
@@ -292,7 +292,7 @@ npm install @libo11y/rum-connect
 npm install @libo11y/rum-replay      # session replay for RUM
 npm install @libo11y/react-native    # React Native apps (preview)
 npm install @libo11y/rum-react-native # RUM for React Native apps (preview)
-npm install https://github.com/libo11y/libo11y/releases/download/ts/v0.6.0/libo11y-rum-expo-router-0.6.0.tgz # Expo Router screen names (preview, not on npm yet)
+npm install @libo11y/rum-expo-router  # Expo Router screen names for React Native RUM (preview)
 npm install --save-dev @libo11y/sourcemaps # uploads source maps to the RUM gateway
 ```
 
@@ -309,11 +309,9 @@ is a preview whose API can change in a minor release. `@libo11y/rum-react-native
 RUM for React Native apps over `@libo11y/react-native`, and
 `@libo11y/rum-expo-router`, the Expo Router adapter for it, are previews
 that first ship in `ts/v0.6.0` (`ts/v0.5.0` was never published).
-Fourteen packages are published on npm at `0.6.0`, and all fifteen are
-attached as tarballs to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)
-(including `@libo11y/rum-expo-router`, which installs from there until its
-first manual npm publish).
+All fifteen packages are published on npm at `0.7.0` and attached as
+tarballs to the
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0).
 
 ## Quick start (TypeScript)
 
