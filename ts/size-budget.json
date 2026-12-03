@@ -127,7 +127,7 @@
     "@libo11y/rum-react-native errors()": {
       "base": "@libo11y/rum-react-native setupRumReactNative",
       "code": "import { errors, setupRumReactNative } from \"@libo11y/rum-react-native\"; (globalThis as Record<string, unknown>).__x = [setupRumReactNative, errors()];\n",
-      "budget": 1536
+      "budget": 4352
     },
     "@libo11y/rum-react-native taps()": {
       "base": "@libo11y/rum-react-native setupRumReactNative",

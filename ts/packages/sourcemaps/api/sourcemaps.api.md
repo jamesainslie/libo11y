@@ -5,13 +5,70 @@
 ```ts
 
 // @public
+export interface DsymFile {
+    read(): Promise<Buffer>;
+    readonly source: string;
+}
+
+// @public
+export class DsymUploadError extends Error {
+    constructor(message: string, status: number, file: string, uploaded: readonly UploadedDsym[], options?: ErrorOptions);
+    readonly file: string;
+    readonly status: number;
+    readonly uploaded: readonly UploadedDsym[];
+}
+
+// @public
+export interface DsymUploadOptions {
+    readonly concurrency?: number;
+    readonly endpoint: string;
+    readonly fetch?: typeof fetch;
+    readonly onSkip?: (source: string) => void;
+    readonly paths: readonly string[];
+    readonly service: string;
+    readonly token: string;
+}
+
+// @public
+export function findDsyms(paths: readonly string[]): Promise<DsymFile[]>;
+
+// @public
 export function findSourceMaps(directory: string, urlPrefix: string): Promise<SourceMapFile[]>;
+
+// @public
+export interface MachOImage {
+    readonly arch: string;
+    readonly dwarf: boolean;
+    readonly uuid: string;
+}
+
+// @public
+export function machOImages(buf: Buffer): MachOImage[];
 
 // @public
 export interface SourceMapFile {
     readonly map: string;
     readonly script: string;
     readonly url: string;
+}
+
+// @public
+export interface StoredImage {
+    // (undocumented)
+    readonly arch: string;
+    readonly key: string;
+    readonly uuid: string;
+}
+
+// @public
+export function uploadDsyms(options: DsymUploadOptions): Promise<UploadedDsym[]>;
+
+// @public
+export interface UploadedDsym {
+    // (undocumented)
+    readonly file: string;
+    // (undocumented)
+    readonly images: readonly StoredImage[];
 }
 
 // @public

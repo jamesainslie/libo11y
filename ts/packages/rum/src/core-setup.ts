@@ -454,7 +454,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
   const shown = lifecycle.visible;
   const summary = createSummaryAccumulator({
     platform,
-    emit: (attrs) => telemetry?.event(EVENT_RUM_VIEW_SUMMARY, attrs),
+    emit: (attrs) => telemetry?.event(EVENT_RUM_VIEW_SUMMARY, attrs) ?? false,
     now: deps.perfNow,
     visible: shown,
     context: () => {
@@ -712,12 +712,15 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     settings: () => settings,
     now: deps.perfNow,
     timeOrigin: deps.timeOrigin ?? performance.timeOrigin,
-    emit(name, attrs = {}, ctx, body) {
-      if (sdkDisabled || !gate.recording()) return;
-      const s = session.current();
-      const v = views.current();
+    emit(name, attrs = {}, ctx, body, time) {
+      if (sdkDisabled || !gate.recording()) return false;
+      // An event of something earlier carries only what its caller knows of that time: the
+      // session, view, user and event attributes current now may not be its own.
+      const earlier = time !== undefined;
+      const s = earlier ? undefined : session.current();
+      const v = earlier ? undefined : views.current();
       let decorated: LogAttributes = {};
-      for (const d of decorators) {
+      for (const d of earlier ? [] : decorators) {
         if (!d.names.has(name)) continue;
         try {
           decorated = { ...decorated, ...d.attrs() };
@@ -728,15 +731,14 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
       const merged = {
         ...(s === undefined ? {} : { [ATTR_SESSION_ID]: s.id }),
         ...(v === undefined ? {} : { [ATTR_RUM_VIEW_ID]: v.id }),
-        ...(userId === undefined ? {} : { [ATTR_USER_ID]: userId }),
+        ...(userId === undefined || earlier ? {} : { [ATTR_USER_ID]: userId }),
         ...decorated,
         ...attrs,
       };
-      if (body === undefined) {
-        t.event(name, merged, ctx);
-        return;
-      }
+      if (body === undefined)
+        return t.event(name, merged, ctx, time === undefined ? undefined : new Date(time));
       bodyLogger.emit({
+        ...(time === undefined ? {} : { timestamp: time }),
         eventName: name,
         severityNumber: SeverityNumber.INFO,
         severityText: "INFO",
@@ -745,6 +747,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
         // Body events report page-level values at a hide, so the span active then is unrelated.
         context: ctx ?? ROOT_CONTEXT,
       });
+      return true;
     },
     onRequestStart(hook) {
       hooks.add(hook);

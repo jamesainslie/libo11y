@@ -32,6 +32,11 @@
  * phone. Engine frames (native, InternalBytecode.js) are kept. Development stacks point at Metro
  * and are kept as they are.
  *
+ * Native crashes and hangs (iOS). With the libo11y native module (env.native), MetricKit's crash and
+ * hang reports become o11y.rum.error records with source crash or hang, attributed to the session
+ * and screen they happened in (native-reports.ts). Without the module, as on Android or on an app
+ * binary built before it, the collector records JavaScript errors only.
+ *
  * Every error goes through recordError, so it counts in the screen's summary, retains an unsampled
  * session, and carries the breadcrumbs. An error raised while one is being recorded is not recorded
  * again. Stop restores the previous global handler while RUM's is still the installed one; a
@@ -42,6 +47,7 @@ import type { RUMErrorSource } from "@libo11y/spec";
 import { diag } from "@opentelemetry/api";
 import type { ErrorsEnv, GlobalErrorHandler } from "./contracts/env.ts";
 import { hermesStack } from "./hermes-stack.ts";
+import { startNativeReports } from "./native-reports.ts";
 
 /** How long a fatal error in a release build waits for the flush before it reaches the previous handler. */
 export const FATAL_FLUSH_MILLIS = 2000;
@@ -50,6 +56,8 @@ export const FATAL_FLUSH_MILLIS = 2000;
 export interface ErrorsWithOptions {
   /** Default FATAL_FLUSH_MILLIS. */
   readonly fatalFlushMillis?: number;
+  /** When native reports are read after the start, then every last of these. Default POLL_MILLIS of native-reports.ts. */
+  readonly nativePollMillis?: readonly number[];
 }
 
 /** The error.type values of a request the app aborted, which is not a failure. */
@@ -96,6 +104,23 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
   const flushMillis = o.fatalFlushMillis ?? FATAL_FLUSH_MILLIS;
   return {
     name: "errors",
+    // RUM erases its storage on a denied start and on every revoke, also when this collector is not
+    // running (remote configuration switched it off): the native module then stops keeping reports
+    // and deletes what it holds, and the erase waits until it has.
+    ...(env.native === undefined
+      ? {}
+      : {
+          clear: async () => {
+            try {
+              await env.native?.setRecording(false);
+            } catch (err) {
+              // The module stops recording in this process anyway; the next denied start or
+              // revoke deletes again.
+              diag.warn("o11y: rum: the native module could not delete what it holds", err);
+              throw err;
+            }
+          },
+        }),
     start(rt: RumRuntime) {
       let stopped = false;
       let recording = false;
@@ -168,7 +193,8 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
         } catch (err) {
           diag.warn("o11y: rum: emitting the summary before a crash failed", err);
         }
-        rt.telemetry.forceFlush().then(go, go);
+        // The crash waits for the flush and for the fatal context, within the deadline.
+        Promise.all([nativeReports?.fatal(), rt.telemetry.forceFlush()]).then(go, go);
       };
       if (utils !== undefined && previous !== undefined) utils.setGlobalHandler(handler);
 
@@ -202,8 +228,19 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
         }
       });
 
+      const nativeReports =
+        env.native === undefined
+          ? undefined
+          : startNativeReports(rt, {
+              native: env.native,
+              setTimeout: env.setTimeout,
+              clearTimeout: env.clearTimeout,
+              ...(o.nativePollMillis === undefined ? {} : { pollMillis: o.nativePollMillis }),
+            });
+
       return () => {
         stopped = true;
+        nativeReports?.stop();
         if (utils !== undefined && previous !== undefined && utils.getGlobalHandler() === handler) {
           utils.setGlobalHandler(previous);
         }

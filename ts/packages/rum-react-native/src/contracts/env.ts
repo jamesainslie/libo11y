@@ -2,6 +2,7 @@
  * Contract. What the React Native RUM collectors read from the runtime. Internal: env.ts reads the
  * real globals, and tests pass a fake, so no module a test imports loads react-native.
  */
+import type { Libo11yNative } from "@libo11y/react-native/internal";
 
 /** React Native's performance.rnStartupTiming, in performance.now() time. */
 export interface StartupTimingLike {
@@ -14,6 +15,11 @@ export interface StartupTimingLike {
 export interface RumReactNativeEnv {
   /** performance.rnStartupTiming, where the runtime has it. */
   readonly startupTiming?: StartupTimingLike;
+  /**
+   * The process start time the libo11y native module reads from the kernel, epoch milliseconds.
+   * Absent without the module.
+   */
+  readonly processStart?: number;
   /** performance.now() when `@libo11y/rum-react-native` was first evaluated: the app start fallback. */
   readonly loadedAt: number;
   /** False while the app is in the background, or inactive on iOS. */
@@ -52,6 +58,11 @@ export interface HermesInternalLike {
 
 /** What the errors collector reads from the runtime. */
 export interface ErrorsEnv {
+  /**
+   * The libo11y native module, for native crashes and hangs. Absent without it, as on Android or
+   * on an app binary built before the module, and the collector then records JavaScript errors only.
+   */
+  readonly native?: Libo11yNative;
   /** The ErrorUtils global, absent outside React Native. */
   readonly errorUtils?: ErrorUtilsLike;
   /** The HermesInternal global, absent on another engine. */

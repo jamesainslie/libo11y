@@ -8,7 +8,7 @@ GO_TEST_P ?= 4
 # gate runs on each module separately.
 GO_MODULES := go go/o11ygin go/o11yconnect go/o11ysql go/o11yrum go/o11ymcp ops
 
-.PHONY: spec-check spec-generate spec-drift ops-generate ops-check ops-integration-up ops-integration-down ops-integration ops-promtool-test ops-release-check ops-release-check-test test lint vet tidy-check vuln release-check zig-release-check python-release-check rust-release-check rust-release-check-test c-release-check dotnet-release-check o11yrum-release-check print-o11yrum-release-version o11yrum-image o11ymcp-release-check print-o11ymcp-release-version o11ymcp-image schema-published schema-published-test release-notes-test release-tag-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ts-install ts-check ts-size ts-browser-test ts-rn-check rum-e2e rust-check rust-msrv zig-check zig-integrations-check zig-hygiene-test python-check python-hygiene-test c-check c-sanitize ruby-check ruby-release-check ruby-gem-plan-test dotnet-check java-check java-format java-hygiene-test java-release-check java-release-check-test java-central-publish-test ci
+.PHONY: spec-check spec-generate spec-drift ops-generate ops-check ops-integration-up ops-integration-down ops-integration ops-promtool-test ops-release-check ops-release-check-test test lint vet tidy-check vuln release-check zig-release-check python-release-check rust-release-check rust-release-check-test c-release-check dotnet-release-check o11yrum-release-check print-o11yrum-release-version o11yrum-image o11ymcp-release-check print-o11ymcp-release-version o11ymcp-image schema-published schema-published-test release-notes-test release-tag-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ts-install ts-check ts-size ts-browser-test ts-rn-check ts-rn-ios rum-e2e rust-check rust-msrv zig-check zig-integrations-check zig-hygiene-test python-check python-hygiene-test c-check c-sanitize ruby-check ruby-release-check ruby-gem-plan-test dotnet-check java-check java-format java-hygiene-test java-release-check java-release-check-test java-central-publish-test ci
 
 # Validate the spec registry against the libo11y policy suite (naming,
 # ownership, sensitivity, cardinality, events, units).
@@ -111,6 +111,16 @@ ts-rn-check: ts-install
 	cd ts && set -- fixtures/expo-app/dist-size/_expo/static/js/android/*.js.map \
 		&& { [ "$$#" -eq 1 ] && [ -f "$$1" ] || { echo "ts-rn-check: expected one Android source map, found: $$*" >&2; exit 1; }; } \
 		&& bun scripts/rn-bundle-size.ts --check --summary "$${GITHUB_STEP_SUMMARY:-/dev/null}" --map "$$1" --bundle "$${1%.map}"
+
+# The libo11y native module in a real iOS build (macOS with Xcode and
+# CocoaPods): the fixture Expo app with the packed packages, expo prebuild,
+# pod install (which must autolink Libo11yNative), a Release build for the
+# iOS simulator, then a simulator run that checks the app found the module
+# and sent app_load to a local collector. MetricKit delivers no reports in
+# the simulator. CI runs it in the ts-react-native-ios job.
+ts-rn-ios: ts-install
+	bash ts/scripts/rn-fixture.sh
+	bash ts/scripts/rn-ios.sh
 
 # Browser suites under Playwright: @libo11y/web and @libo11y/webext in
 # headless Chromium, @libo11y/rum and its adapters in headless Chromium,

@@ -118,10 +118,84 @@ export interface KeyValueStorage {
 }
 
 // @public
+export interface Libo11yNative {
+    acknowledgeDiagnostics(ids: readonly string[]): void;
+    contextHistory(): Promise<NativeContextEntry[]>;
+    pendingDiagnostics(): Promise<NativeDiagnostic[]>;
+    prewarmed(): boolean;
+    processStart(): number | undefined;
+    recordContext(entry: NativeContextEntry): Promise<boolean>;
+    setRecording(on: boolean): Promise<void>;
+}
+
+// @public
+export function libo11yNative(): Libo11yNative | undefined;
+
+// @public
+export function libo11yNativeFrom(raw: unknown): Libo11yNative | undefined;
+
+// @public
 export function memoryStorage(): KeyValueStorage;
 
 // @public
 export const MOBILE_ENV_DEFAULTS: Readonly<Record<string, string>>;
+
+// @public
+export const NATIVE_ABI = 1;
+
+// @public
+export const NATIVE_MODULE_NAME = "Libo11yNative";
+
+// @public
+export interface NativeContextEntry {
+    readonly at: number;
+    readonly fatal?: boolean;
+    readonly kept?: boolean;
+    readonly late?: boolean;
+    readonly pid?: number;
+    readonly processStart?: number;
+    readonly report?: string;
+    readonly seq: number;
+    // (undocumented)
+    readonly sessionId: string;
+    readonly since?: number;
+    readonly updateId?: string;
+    readonly version?: string;
+    // (undocumented)
+    readonly viewId: string;
+    // (undocumented)
+    readonly viewKind: string;
+    // (undocumented)
+    readonly viewName: string;
+}
+
+// @public
+export interface NativeDiagnostic {
+    // (undocumented)
+    readonly appBuild?: string;
+    // (undocumented)
+    readonly appVersion?: string;
+    readonly begin: number;
+    readonly callStackTree?: unknown;
+    // (undocumented)
+    readonly end: number;
+    // (undocumented)
+    readonly exceptionCode?: number;
+    readonly exceptionType?: number;
+    readonly hangSeconds?: number;
+    readonly id: string;
+    // (undocumented)
+    readonly kind: "crash" | "hang";
+    // (undocumented)
+    readonly objcMessage?: string;
+    readonly objcName?: string;
+    // (undocumented)
+    readonly osVersion?: string;
+    readonly pid?: number;
+    readonly signal?: number;
+    // (undocumented)
+    readonly terminationReason?: string;
+}
 
 // @public
 export interface NetworkInstrumentation {

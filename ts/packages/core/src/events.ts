@@ -33,16 +33,16 @@ export function lastWins(earlier: LogAttributes, later: LogAttributes): LogAttri
 /**
  * Emits event name through pipeline. The pipeline reads attrs and forces the context inside its own
  * guard, so nothing a caller passes throws from here. strict rethrows a replacer or sink failure,
- * for the startup canary.
+ * for the startup canary. Returns whether the OTLP sink took the record.
  */
 export function emitEvent(
   pipeline: LogPipeline,
   name: string,
   attrs?: LogAttributes,
   ctx?: Context,
-  opts: { readonly strict?: boolean; readonly consoleOnly?: boolean } = {},
-): void {
-  pipeline.emit("info", name, attrs, {
+  opts: { readonly strict?: boolean; readonly consoleOnly?: boolean; readonly time?: Date } = {},
+): boolean {
+  return pipeline.emit("info", name, attrs, {
     ...opts,
     ...(ctx === undefined ? {} : { ctx }),
     force: true,

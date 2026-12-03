@@ -80,7 +80,7 @@ const DEFAULT_TIMEOUT_MILLIS = 120_000;
 // such as a line break pasted into a CI secret, would make fetch throw an error quoting it.
 const TOKEN = /^[\x21-\x7e]+$/;
 
-const defaultDeps: UploadDeps = {
+export const defaultDeps: UploadDeps = {
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
 
@@ -149,7 +149,8 @@ export function checkToken(token: string): void {
   }
 }
 
-function endpointURL(endpoint: string): URL {
+/** The gateway URL of an upload path under endpoint. */
+export function endpointURL(endpoint: string, path: string = UPLOAD_PATH): URL {
   let url: URL;
   try {
     url = new URL(endpoint);
@@ -157,12 +158,12 @@ function endpointURL(endpoint: string): URL {
     throw new TypeError(`@libo11y/sourcemaps: endpoint ${JSON.stringify(endpoint)} is not a URL`);
   }
   if (!url.pathname.endsWith("/")) url.pathname += "/";
-  return new URL(UPLOAD_PATH, url);
+  return new URL(path, url);
 }
 
 // describe renders an error with its cause, where fetch keeps the reason a request failed, such as
 // ECONNREFUSED or a certificate error.
-function describe(err: unknown): string {
+export function describe(err: unknown): string {
   if (!(err instanceof Error)) return String(err);
   const cause: unknown = err.cause;
   if (cause instanceof Error) return `${err.message}: ${cause.message}`;
@@ -171,12 +172,16 @@ function describe(err: unknown): string {
 }
 
 // redact removes the token from a message, whatever a runtime put in its error.
-function redact(message: string, token: string): string {
+export function redact(message: string, token: string): string {
   return token === "" ? message : message.split(token).join("[token]");
 }
 
 // sanitizeCause clones an error chain with the token redacted so UploadError.cause never leaks it.
-function sanitizeCause(err: unknown, token: string, seen = new Set<unknown>()): Error | undefined {
+export function sanitizeCause(
+  err: unknown,
+  token: string,
+  seen: Set<unknown> = new Set<unknown>(),
+): Error | undefined {
   if (err === undefined || err === null) return undefined;
   if (err instanceof Error) {
     if (seen.has(err)) return undefined;
@@ -212,19 +217,53 @@ async function uploadOne(
   }
   url.searchParams.set("url", file.url);
   const body = gzipSync(await readFile(file.map));
+  const text = await postUpload(
+    { url, body, contentType: "application/json", token: options.token, label: file.url, file: file.script },
+    doFetch,
+    deps,
+  );
+  const key = keyOf(text);
+  if (key !== "") return { script: file.script, url: file.url, key };
+  const detail = redact(text, options.token).trim().slice(0, 200);
+  throw new UploadError(
+    `upload of ${file.url} returned 201 without an object key${detail === "" ? "" : `: ${detail}`}`,
+    201,
+    file.script,
+  );
+}
+
+/** One gzipped upload to the gateway. */
+export interface PostUpload {
+  readonly url: URL;
+  readonly body: Buffer<ArrayBuffer>;
+  readonly contentType: string;
+  readonly token: string;
+  /** What the upload is, for error messages: a script URL or a file path. */
+  readonly label: string;
+  /** The file UploadError names. */
+  readonly file: string;
+}
+
+/**
+ * POSTs one gzipped body with the bearer token and returns the text of the 201 response. A 429, a
+ * 5xx, a timeout or a network failure is retried, up to three attempts in all, waiting for the
+ * response's Retry-After (at most ten seconds) when it has one. Anything else throws an UploadError
+ * with the token redacted.
+ */
+export async function postUpload(p: PostUpload, doFetch: typeof fetch, deps: UploadDeps): Promise<string> {
   const timeoutMillis = deps.timeoutMillis ?? DEFAULT_TIMEOUT_MILLIS;
   for (let attempt = 1; ; attempt++) {
     let res: Response;
     let body201: string | undefined;
     try {
-      res = await doFetch(url, {
+      res = await doFetch(p.url, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${options.token}`,
-          "content-type": "application/json",
+          authorization: `Bearer ${p.token}`,
+          "content-type": p.contentType,
           "content-encoding": "gzip",
         },
-        body,
+        body: p.body,
         signal: AbortSignal.timeout(timeoutMillis),
       });
       if (res.status === 201) body201 = await res.text();
@@ -236,39 +275,23 @@ async function uploadOne(
       const reason =
         err instanceof Error && err.name === "TimeoutError"
           ? `timed out after ${timeoutMillis} ms`
-          : redact(describe(err), options.token);
-      throw new UploadError(
-        `upload of ${file.url} could not reach the gateway: ${reason}`,
-        0,
-        file.script,
-        [],
-        {
-          cause: sanitizeCause(err, options.token),
-        },
-      );
+          : redact(describe(err), p.token);
+      throw new UploadError(`upload of ${p.label} could not reach the gateway: ${reason}`, 0, p.file, [], {
+        cause: sanitizeCause(err, p.token),
+      });
     }
-    if (res.status === 201) {
-      const text = body201 ?? "";
-      const key = keyOf(text);
-      if (key !== "") return { script: file.script, url: file.url, key };
-      const detail = redact(text, options.token).trim().slice(0, 200);
-      throw new UploadError(
-        `upload of ${file.url} returned 201 without an object key${detail === "" ? "" : `: ${detail}`}`,
-        res.status,
-        file.script,
-      );
-    }
+    if (res.status === 201) return body201 ?? "";
     if ((res.status === 429 || res.status >= 500) && attempt < MAX_ATTEMPTS) {
       await res.body?.cancel().catch(() => {});
       await deps.sleep(retryDelay(attempt, res.headers.get("retry-after")));
       continue;
     }
     const text = await res.text().catch(() => "");
-    const detail = redact(text, options.token).trim().slice(0, 200);
+    const detail = redact(text, p.token).trim().slice(0, 200);
     throw new UploadError(
-      `upload of ${file.url} failed with ${res.status}${detail === "" ? "" : `: ${detail}`}`,
+      `upload of ${p.label} failed with ${res.status}${detail === "" ? "" : `: ${detail}`}`,
       res.status,
-      file.script,
+      p.file,
     );
   }
 }

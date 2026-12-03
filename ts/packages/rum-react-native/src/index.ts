@@ -78,7 +78,10 @@ export function remoteConfig(opts: RemoteConfigOptions = {}): RemoteConfig {
  * stacks name the app's bundle app:///main.jsbundle (iOS) or app:///index.android.bundle
  * (Android), so the gateway finds the source maps uploaded under those names. Render errors reach
  * RUM through an error boundary: `@libo11y/rum-react`'s RumErrorBoundary, or rum.addError with
- * source boundary. Pass it in rum.collectors.
+ * source boundary. On iOS, when the app binary has the libo11y native module of
+ * `@libo11y/react-native`, it also records the native crashes and hangs MetricKit reports on a later
+ * launch (sources crash and hang), attributed to the session and screen they happened in. Pass it in
+ * rum.collectors.
  */
 export function errors(): RumCollector {
   return errorsWith(defaultErrorsEnv());

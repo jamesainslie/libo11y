@@ -61,6 +61,12 @@ export interface SessionManager {
   retain(reason: "error" | "frustration"): boolean;
   /** send for a kept session, buffer for the current unkept one, drop for an old unkept one. */
   decide(sessionId: string | undefined): SessionDecision;
+  /**
+   * Tells decide whether an earlier process kept a session this context does not know, as a
+   * native report a later launch delivers says, so a record of that session keeps that decision.
+   * A session this context knows keeps its own.
+   */
+  recall(sessionId: string, kept: boolean): void;
   /** Forgets the session and removes it from the store (consent revoked). */
   clear(): void;
   subscribe(listener: (event: SessionEvent) => void): () => void;

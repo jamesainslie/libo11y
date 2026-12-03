@@ -369,6 +369,8 @@ export interface EmitOptions {
   readonly otlpOnly?: boolean;
   /** Emit under forceEmit(ctx), so the level gate never drops the record. */
   readonly force?: boolean;
+  /** When the record's subject happened, for a record of something earlier. Default now. */
+  readonly time?: Date;
   /** The event name to place first after normalization and replacement. */
   readonly eventName?: string;
   /**
@@ -429,13 +431,15 @@ export class LogPipeline {
   /**
    * Emits one record to every sink. It throws only when strict, and then what the replacer or a
    * sink threw. Otherwise a failure is reported to onError and the record, or the failing sink's
-   * copy of it, is dropped.
+   * copy of it, is dropped. Returns whether the OTLP sink took the record: false when it was
+   * filtered, dropped or failed there, or there is no OTLP sink.
    */
-  emit(level: LogLevel, msg: string, attrs: LogAttributes | undefined, opts: EmitOptions = {}): void {
+  emit(level: LogLevel, msg: string, attrs: LogAttributes | undefined, opts: EmitOptions = {}): boolean {
     const strict = opts.strict === true;
     let failures: SinkFailure[];
+    const taken = { otlp: false };
     try {
-      failures = this.write(level, msg, attrs, opts);
+      failures = this.write(level, msg, attrs, opts, taken);
     } catch (err) {
       const replacer = err instanceof ReplacerFailure ? err : undefined;
       if (strict) throw replacer === undefined ? err : replacer.cause;
@@ -447,9 +451,9 @@ export class LogPipeline {
               replacer.cause,
             ),
       );
-      return;
+      return false;
     }
-    if (failures.length === 0) return;
+    if (failures.length === 0) return taken.otlp;
     if (strict) {
       const errors = failures.map((f) => f.error);
       throw errors.length === 1 ? errors[0] : new AggregateError(errors, "o11y: log sinks failed");
@@ -457,6 +461,7 @@ export class LogPipeline {
     for (const f of failures) {
       this.report(failure(`o11y: writing a log record to ${f.sink} failed`, f.error));
     }
+    return taken.otlp;
   }
 
   // write runs the pipeline for one record and returns what each failing sink threw.
@@ -465,6 +470,7 @@ export class LogPipeline {
     msg: string,
     attrs: LogAttributes | undefined,
     opts: EmitOptions,
+    taken: { otlp: boolean },
   ): SinkFailure[] {
     let ctx = opts.ctx ?? context.active();
     if (opts.force === true) ctx = forceEmit(ctx);
@@ -490,7 +496,7 @@ export class LogPipeline {
     if (this.replacer !== undefined || captured || opts.eventName !== undefined) {
       built = seal(built, captured, opts.eventName);
     }
-    const time = this.now();
+    const time = opts.time ?? this.now();
     const failures: SinkFailure[] = [];
 
     if (this.console !== undefined && opts.otlpOnly !== true) {
@@ -513,6 +519,7 @@ export class LogPipeline {
           attributes: otlpMap(this.policy.logAttributes(built)) as Record<string, never>,
           context: markClassified(ctx),
         });
+        taken.otlp = true;
       } catch (error) {
         failures.push({ sink: "OTLP", error });
       }

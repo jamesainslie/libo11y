@@ -270,8 +270,8 @@
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "5ac061675f08eb10472c1b6088463b2c3bf72ac4082d28ee1c6c5d2b7e49038e",
-      "bytes": 59177
+      "sha256": "5b93b8f48354103f265a13afe75e23587e84f4e9d7d19a4423510b6fd7c161c2",
+      "bytes": 59760
     },
     {
       "path": "docs/DESIGN.md",
@@ -291,8 +291,8 @@
       "path": "docs/RUM.md",
       "title": "libo11y RUM",
       "category": "docs",
-      "sha256": "cce7028477a1a5d5a4123332f33745707da64d4a4e7f9da38d05fca71d59fe24",
-      "bytes": 54020
+      "sha256": "4465efdc75319b709a81034c085ae43d56c973e1cd9cd900fd15d0a34883d2bd",
+      "bytes": 55909
     },
     {
       "path": "docs/SPEC.md",
@@ -445,8 +445,8 @@
       "path": "ts/packages/react-native/README.md",
       "title": "@libo11y/react-native",
       "category": "readme",
-      "sha256": "14977b83093dc7f2a04330cf98aaee6c757ccaffb69fcdad1b7c5817a9735cc1",
-      "bytes": 2470
+      "sha256": "89fd85b35351bc9193533b2f19a5d925e37cde6070ecf6ddbc1c92b8ab20d1a6",
+      "bytes": 5332
     },
     {
       "path": "ts/packages/rum-connect/README.md",
@@ -466,8 +466,8 @@
       "path": "ts/packages/rum-react-native/README.md",
       "title": "@libo11y/rum-react-native",
       "category": "readme",
-      "sha256": "363cddfd2ce2a6c7e02bb9441dbc0bc05c8fb77852aa5495ef20cb57701b056a",
-      "bytes": 13847
+      "sha256": "8732ccbadf0fa58517bc4cd8bfa3890ed7ceb90e603da62fd2cdb2dec973ecd3",
+      "bytes": 20465
     },
     {
       "path": "ts/packages/rum-react/README.md",
@@ -508,8 +508,8 @@
       "path": "ts/packages/sourcemaps/README.md",
       "title": "@libo11y/sourcemaps",
       "category": "readme",
-      "sha256": "963347e726f396a08b27baa2c56b16fb106e98db1f1ab63b164b3b183aa6e6d7",
-      "bytes": 4713
+      "sha256": "54e86a849f21a2c557a8fb61270d218797a279c35237818847983a30ba9fee45",
+      "bytes": 7592
     },
     {
       "path": "ts/packages/spec/README.md",

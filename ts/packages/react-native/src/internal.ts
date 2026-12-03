@@ -18,6 +18,15 @@ export {
   RN_SCOPE,
 } from "./instrumentation/network.ts";
 export { appStateLifecycle } from "./lifecycle.ts";
+export {
+  type Libo11yNative,
+  libo11yNative,
+  libo11yNativeFrom,
+  NATIVE_ABI,
+  NATIVE_MODULE_NAME,
+  type NativeContextEntry,
+  type NativeDiagnostic,
+} from "./native.ts";
 export type {
   ReactNativeConsentOptions,
   ReactNativeInstrumentationOptions,

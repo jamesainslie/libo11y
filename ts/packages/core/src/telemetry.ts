@@ -118,8 +118,13 @@ export interface Telemetry {
   readonly resource: Resource;
   /** The resolved configuration on one line, as the canary reports it. */
   effectiveConfig(): string;
-  /** Emits a contract-bearing event: a forced info record named name, correlated to ctx. */
-  event(name: string, attrs?: LogAttributes, ctx?: Context): void;
+  /**
+   * Emits a contract-bearing event: a forced info record named name, correlated to ctx. time is
+   * when it happened, for an event of something earlier, such as a crash an earlier launch had.
+   * Default now. Returns whether the log export pipeline took the record: false when it was
+   * dropped before it, as by a failing attrReplacer, or logs are off.
+   */
+  event(name: string, attrs?: LogAttributes, ctx?: Context, time?: Date): boolean;
   /** Exports everything buffered, signal by signal. Never rejects. */
   forceFlush(opts?: LifecycleOptions): Promise<SignalReport>;
   /** Stops every signal. Idempotent: every call returns the first call's promise, which never rejects. */
@@ -502,8 +507,8 @@ class TelemetryHandle implements Telemetry {
     return this.parts.effectiveConfig;
   }
 
-  event(name: string, attrs?: LogAttributes, ctx?: Context): void {
-    emitEvent(this.parts.pipeline, name, attrs, ctx);
+  event(name: string, attrs?: LogAttributes, ctx?: Context, time?: Date): boolean {
+    return emitEvent(this.parts.pipeline, name, attrs, ctx, time === undefined ? {} : { time });
   }
 
   private steps(): Step[] {

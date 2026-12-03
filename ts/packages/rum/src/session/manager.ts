@@ -15,8 +15,8 @@
  * removed session as its previous.
  *
  * decide(id): a missing ID means the current session. The current session sends when kept and
- * buffers otherwise. Any of the last four sessions this context knew sends when it was kept and
- * drops otherwise. An unknown ID drops.
+ * buffers otherwise. Any of the last four sessions this context knew, or recalled from an earlier
+ * process, sends when it was kept and drops otherwise. An unknown ID drops.
  */
 import type {
   SessionDecision,
@@ -29,6 +29,11 @@ import { randomUuid } from "../ids.ts";
 import { sessionSampled } from "./sampling.ts";
 
 const RECENT = 4;
+/**
+ * The earlier processes' sessions recall keeps decisions for: as many as the native context
+ * history holds entries, so one poll's reports cannot push out each other's before export.
+ */
+const RECALLED = 64;
 
 export interface SessionManagerOptions {
   readonly store: SessionStore;
@@ -52,6 +57,8 @@ export function createSessionManager(opts: SessionManagerOptions): SessionManage
   const listeners = new Set<(e: SessionEvent) => void>();
   /** Sessions this context knew, newest last, with whether each was kept. */
   const recent = new Map<string, boolean>();
+  /** Decisions recall gave for sessions an earlier process had, apart from recent. */
+  const recalled = new Map<string, boolean>();
   let state: SessionState | undefined;
   /** start() was called and not cleared since. */
   let started = false;
@@ -179,13 +186,20 @@ export function createSessionManager(opts: SessionManagerOptions): SessionManage
       const id = sessionId ?? s?.id;
       if (id === undefined) return "drop";
       if (s !== undefined && id === s.id) return s.retained === undefined ? "buffer" : "send";
-      return recent.get(id) === true ? "send" : "drop";
+      return (recent.get(id) ?? recalled.get(id)) === true ? "send" : "drop";
+    },
+    recall(sessionId, kept) {
+      if (recent.has(sessionId) || live()?.id === sessionId) return;
+      recalled.delete(sessionId);
+      recalled.set(sessionId, kept);
+      while (recalled.size > RECALLED) recalled.delete(recalled.keys().next().value as string);
     },
     clear() {
       generation++;
       forgotten = undefined;
       state = undefined;
       recent.clear();
+      recalled.clear();
       started = false;
       ready = false;
       unsubscribe?.();

@@ -97,6 +97,11 @@ test("stagePackageJson drops private and scripts and sets files and publishConfi
   assert.equal(staged.type, "module");
 });
 
+test("stagePackageJson keeps the files a package lists beyond dist, such as a native module", () => {
+  const staged = stagePackageJson({ ...spec, files: ["ios", "expo-module.config.json", "dist"] }, "1.2.3");
+  assert.deepEqual(staged.files, ["dist", "ios", "expo-module.config.json", "README.md", "LICENSE"]);
+});
+
 test("stagePackageJson pins every workspace dependency to the exact version", () => {
   const staged = stagePackageJson(core, "1.2.3");
   assert.deepEqual(staged.dependencies, { "@libo11y/spec": "1.2.3" });

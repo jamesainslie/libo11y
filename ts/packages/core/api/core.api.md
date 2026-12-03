@@ -449,7 +449,7 @@ export function startRecord(ctx?: Context): {
 // @public
 export interface Telemetry {
     effectiveConfig(): string;
-    event(name: string, attrs?: LogAttributes, ctx?: Context): void;
+    event(name: string, attrs?: LogAttributes, ctx?: Context, time?: Date): boolean;
     forceFlush(opts?: LifecycleOptions): Promise<SignalReport>;
     // (undocumented)
     readonly logger: Logger;

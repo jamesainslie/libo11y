@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { startFakeGateway } from "./test-support/gateway.ts";
+import { thinMachO } from "./test-support/macho.ts";
 import { tempDirs } from "./test-support/tmp.ts";
 import { VERSION } from "./version.ts";
 
@@ -199,4 +200,58 @@ test("a partial failure still lists the maps that uploaded", async () => {
   } finally {
     await gw.close();
   }
+});
+
+test("dsyms uploads every DWARF file under the paths and prints each binary it stored", async () => {
+  const dir = tempDir("sm-cli-dsym-");
+  const dwarf = join(dir, "App.app.dSYM", "Contents", "Resources", "DWARF");
+  mkdirSync(dwarf, { recursive: true });
+  writeFileSync(
+    join(dwarf, "App"),
+    thinMachO({ cpu: "arm64", uuid: "01D477BF-A665-3EB1-82F6-73C506E70C92", dwarf: true }),
+  );
+  const gw = await startFakeGateway(
+    () => 201,
+    0,
+    undefined,
+    () =>
+      JSON.stringify({
+        images: [
+          {
+            uuid: "01D477BF-A665-3EB1-82F6-73C506E70C92",
+            arch: "arm64",
+            key: "dsyms/shop-app/01d4/symbols.v1",
+          },
+        ],
+      }),
+  );
+  try {
+    const r = await cli(["dsyms", "--endpoint", gw.url, "--service", "shop-app", dir], {
+      O11Y_SOURCEMAPS_TOKEN: "t",
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout, `uploaded ${join(dwarf, "App")} -> 01D477BF-A665-3EB1-82F6-73C506E70C92 arm64\n`);
+    assert.equal(gw.uploads[0]?.path, "/_o11y/v1/dsyms");
+    assert.deepEqual(gw.uploads[0]?.query, { service: "shop-app" });
+  } finally {
+    await gw.close();
+  }
+});
+
+test("dsyms without a DWARF file, or without a path, fails", async () => {
+  const empty = tempDir("sm-cli-dsym-none-");
+  const none = await cli(["dsyms", "--endpoint", "http://127.0.0.1:9", "--service", "a", empty], {
+    O11Y_SOURCEMAPS_TOKEN: "t",
+  });
+  assert.equal(none.code, 1);
+  assert.match(none.stderr, /no dSYM DWARF files found/);
+  const usage = await cli(["dsyms", "--endpoint", "http://127.0.0.1:9", "--service", "a"], {
+    O11Y_SOURCEMAPS_TOKEN: "t",
+  });
+  assert.equal(usage.code, 2);
+  const missing = await cli(["dsyms", "--endpoint", "http://127.0.0.1:9", empty], {
+    O11Y_SOURCEMAPS_TOKEN: "t",
+  });
+  assert.equal(missing.code, 2);
+  assert.match(missing.stderr, /--service is required/);
 });

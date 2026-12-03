@@ -7,6 +7,9 @@
 import { AppLifecycle } from '@libo11y/react-native/internal';
 import type { ConfigCacheStorage } from '@libo11y/rum/core';
 import type { KeyValueStorage } from '@libo11y/react-native';
+import type { Libo11yNative } from '@libo11y/react-native/internal';
+import type { NativeContextEntry } from '@libo11y/react-native/internal';
+import type { NativeDiagnostic } from '@libo11y/react-native/internal';
 import { ReactNativeDeps } from '@libo11y/react-native/internal';
 import type { ReactNativeSetupOptions } from '@libo11y/react-native';
 import type { ReactNativeTelemetry } from '@libo11y/react-native';
@@ -38,13 +41,38 @@ export interface AppStartOptions {
     // (undocumented)
     readonly env: RumReactNativeEnv;
     readonly now: () => number;
+    readonly timeOrigin?: number;
 }
+
+// @public
+export function attributeReport(d: NativeDiagnostic, history: readonly NativeContextEntry[], currentStart: number | undefined): NativeContextEntry | undefined;
 
 // @public
 export function bundleName(os: string): string;
 
 // @public (undocumented)
 export function createAppStart(o: AppStartOptions): AppStart;
+
+// @public
+export interface DescribedDiagnostic {
+    // (undocumented)
+    readonly hangSeconds?: number;
+    // (undocumented)
+    readonly images: readonly string[];
+    // (undocumented)
+    readonly lines: readonly string[];
+    // (undocumented)
+    readonly message: string;
+    // (undocumented)
+    readonly signal?: string;
+    // (undocumented)
+    readonly source: "crash" | "hang";
+    // (undocumented)
+    readonly type: string;
+}
+
+// @public
+export function describeDiagnostic(d: NativeDiagnostic): DescribedDiagnostic;
 
 // @public
 export interface DeviceSessionStore extends SessionStore {
@@ -60,6 +88,7 @@ export interface ErrorsEnv {
     readonly dev: boolean;
     readonly errorUtils?: ErrorUtilsLike;
     readonly hermes?: HermesInternalLike;
+    readonly native?: Libo11yNative;
     readonly os: string;
     setTimeout(cb: () => void, ms: number): unknown;
     warn(message: string): void;
@@ -71,6 +100,7 @@ export function errorsWith(env: ErrorsEnv, o?: ErrorsWithOptions): RumCollector;
 // @public
 export interface ErrorsWithOptions {
     readonly fatalFlushMillis?: number;
+    readonly nativePollMillis?: readonly number[];
 }
 
 // @public
@@ -109,6 +139,32 @@ export function hermesStack(stack: string, os: string): string;
 
 // @public
 export const LONG_PRESS_MILLIS = 500;
+
+// @public
+export interface NativeReports {
+    fatal(): Promise<unknown>;
+    stop(): void;
+}
+
+// @public
+export interface NativeReportsDeps {
+    // (undocumented)
+    clearTimeout(handle: unknown): void;
+    // (undocumented)
+    readonly native: Libo11yNative;
+    readonly pollMillis?: readonly number[];
+    // (undocumented)
+    setTimeout(cb: () => void, ms: number): unknown;
+}
+
+// @public
+export function nativeStack(tree: unknown, kind?: "crash" | "hang"): {
+    lines: string[];
+    images: string[];
+};
+
+// @public
+export const POLL_MILLIS: readonly number[];
 
 // @public
 export interface PreloadedStorage extends ConfigCacheStorage {
@@ -161,6 +217,7 @@ export interface RumReactNativeEnv {
     // (undocumented)
     clearTimeout(handle: unknown): void;
     readonly loadedAt: number;
+    readonly processStart?: number;
     // (undocumented)
     requestAnimationFrame(cb: () => void): unknown;
     // (undocumented)
@@ -186,6 +243,9 @@ export function screensWith(env: RumReactNativeEnv): RumCollector;
 
 // @public
 export function setupRumReactNativeWith(options: RumReactNativeSetupOptions, deps: RumReactNativeDeps, install: boolean): Promise<ReactNativeRumTelemetry>;
+
+// @public
+export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): NativeReports;
 
 // @public
 export interface StartupTimingLike {

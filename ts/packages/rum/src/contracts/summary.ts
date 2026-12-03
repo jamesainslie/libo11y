@@ -29,8 +29,19 @@ export interface SummaryAccumulator {
   visibility(visible: boolean): void;
   /** Pins a view: while pinned, a closed view is not forgotten, so vitals held for it still reach it. */
   pin(viewId: string, pinned: boolean): void;
-  /** Sends a summary for every view with unsent data. */
-  flush(): void;
+  /**
+   * Sends a summary for every view with unsent data. Returns false when the pipeline did not take
+   * one of them.
+   */
+  flush(): boolean;
   /** Drops everything unsent (consent revoked). */
   reset(): void;
+  /** The seq the next summary of a tracked view will carry, undefined for a view not tracked. */
+  nextSeq(viewId: string): number | undefined;
+  /**
+   * Sends one summary of a view an earlier process showed, as a later launch does for a native
+   * crash or hang it delivers: seq, time on view 0 and key counted once. The view is not tracked.
+   * Returns whether the pipeline took it.
+   */
+  late(view: SummaryView, seq: number, key: SummaryCountKey): boolean;
 }

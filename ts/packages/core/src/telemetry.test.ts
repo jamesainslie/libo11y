@@ -413,6 +413,18 @@ test("event force-emits at info with event.name first", async () => {
   }
 });
 
+test("event takes the time an earlier happening had", async () => {
+  const { platform } = rig();
+  const t = await createTelemetryWith({ ...OPTIONS, logLevel: "error" }, platform);
+  try {
+    t.event("my.event", { k: "v" }, undefined, new Date(Date.UTC(2026, 10, 30, 23, 59, 58)));
+    const [line] = lineObjects(platform.lines as string[]);
+    assert.equal(line?.time, "2026-11-30T23:59:58Z");
+  } finally {
+    await t.shutdown();
+  }
+});
+
 test("captureConsole routes the platform console into the logger until shutdown", async () => {
   const calls: unknown[][] = [];
   const target: PlatformConsole = {
@@ -914,6 +926,17 @@ test("the logger, child and event never throw: what they drop is reported on the
       /^time=\S+ level=WARN msg="o11y: telemetry error" error="o11y: attrReplacer failed on \\"boom\\", the INFO record is dropped: Error"$/,
     );
     assert.match(errors[1] ?? "", /error="o11y: log attributes cannot be read and are dropped: TypeError"$/);
+  } finally {
+    await t.shutdown();
+  }
+});
+
+test("event says whether the log export took the record", async () => {
+  const { platform } = rig();
+  const t = await createTelemetryWith({ ...OPTIONS, attrReplacer: boomReplacer }, platform);
+  try {
+    assert.equal(t.event("o11y.custom", { fine: 1 }), true);
+    assert.equal(t.event("o11y.custom.dropped", { boom: 1 }), false, "a failing attrReplacer drops it");
   } finally {
     await t.shutdown();
   }

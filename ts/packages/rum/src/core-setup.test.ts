@@ -89,7 +89,7 @@ function harness(platform: "react_native" | "web" = "react_native"): Harness {
         const event = t.event.bind(t);
         t.event = (name, ...rest) => {
           emitted.push(name);
-          event(name, ...rest);
+          return event(name, ...rest);
         };
         lifecycle.subscribe({
           hide: () => atPlatformHide.push([...emitted]),
@@ -191,6 +191,48 @@ test("hide hooks run once per hide, every hide signal sends, and show or restore
   h.lifecycle.emit("show");
   h.lifecycle.emit("hide");
   assert.equal(hooks, 3);
+});
+
+test("emit with a time stamps the record when it happened, with the view the caller names", async () => {
+  const h = harness();
+  const t = await setupRumCore(OPTS, { ...RUM, sessionSampleRate: 1 }, h.deps);
+  open = t;
+  const rt = runtimeOf(t);
+  assert.ok(rt);
+  const session = rt.session.current()?.id ?? "";
+  const at = Date.UTC(2026, 11, 1, 9, 0, 0);
+  rt.emit(
+    "o11y.rum.error",
+    {
+      "o11y.rum.error.source": "crash",
+      "exception.type": "EXC_BAD_ACCESS",
+      "session.id": session,
+      "o11y.rum.view.id": "v-old",
+    },
+    undefined,
+    undefined,
+    at,
+  );
+  await t.forceFlush();
+  const bodies = h.transport.requests
+    .filter((r) => r.signal === "logs")
+    .flatMap(
+      (r) =>
+        (
+          JSON.parse(r.body) as {
+            resourceLogs: {
+              scopeLogs: { logRecords: { timeUnixNano: string; attributes: OtlpAttr[] }[] }[];
+            }[];
+          }
+        ).resourceLogs,
+    )
+    .flatMap((rl) => rl.scopeLogs.flatMap((sl) => sl.logRecords));
+  const crash = bodies.find((lr) => lr.attributes.some((a) => a.key === "exception.type"));
+  assert.ok(crash, "the crash record was not sent");
+  assert.equal(crash.timeUnixNano, `${at}000000`);
+  const attrs = Object.fromEntries(crash.attributes.map((a) => [a.key, a.value.stringValue]));
+  assert.equal(attrs["session.id"], session);
+  assert.equal(attrs["o11y.rum.view.id"], "v-old");
 });
 
 test("time on view stops while hidden and resumes on show", async () => {

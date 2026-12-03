@@ -231,7 +231,7 @@ export interface FakeRuntime extends RumRuntime {
   readonly countValues: number[];
   readonly retained: string[];
   readonly signals: RumSignal[];
-  readonly events: { name: string; attrs: LogAttributes; ctx?: Context; body?: EventBody }[];
+  readonly events: { name: string; attrs: LogAttributes; ctx?: Context; body?: EventBody; time?: number }[];
   readonly crumbs: string[];
   readonly summaries: Record<string, string | number>[];
   readonly exporter: InMemorySpanExporter;
@@ -297,6 +297,7 @@ export function fakeRuntime(
       return true;
     },
     decide: () => (kept ? "send" : "buffer"),
+    recall: () => {},
     clear: () => {},
     subscribe(l) {
       sessionListeners.add(l);
@@ -375,16 +376,19 @@ export function fakeRuntime(
     rumSettings: settings,
     now: () => clock.now(),
     timeOrigin: performance.timeOrigin,
-    emit(name, attrs = {}, ctx, body) {
-      if (!gate.open) return;
+    emit(name, attrs = {}, ctx, body, time) {
+      if (!gate.open) return false;
       let decorated: LogAttributes = {};
-      for (const d of decorators) if (d.names.has(name)) decorated = { ...decorated, ...d.attrs() };
+      if (time === undefined)
+        for (const d of decorators) if (d.names.has(name)) decorated = { ...decorated, ...d.attrs() };
       events.push({
         name,
         attrs: { ...decorated, ...attrs },
         ...(ctx === undefined ? {} : { ctx }),
         ...(body === undefined ? {} : { body }),
+        ...(time === undefined ? {} : { time }),
       });
+      return true;
     },
     onRequestStart(hook) {
       requestHooks.add(hook);

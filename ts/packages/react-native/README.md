@@ -54,6 +54,55 @@ and `expo-updates`. They are optional peer dependencies: an app that
 imports `./expo` installs them, at Expo SDK 58 or later. The main entry
 imports none of them. Tested on Expo SDK 58 only.
 
+## Native module (iOS)
+
+The package ships an Expo module, `Libo11yNative`, written in Swift, for
+iOS only. Expo's autolinking adds it to an app that lists
+`@libo11y/react-native` in its own `dependencies`, at the next native
+build (`npx expo prebuild` or EAS Build, then `pod install`). It needs no
+config plugin. It needs iOS 16.4 or later, the minimum of Expo SDK 58's
+modules.
+
+- It reads the process start time from the kernel (`sysctl`
+  `kinfo_proc`), so `@libo11y/rum-react-native`'s `app_load` starts when
+  the process did, unless iOS prewarmed the process. The context history
+  records the start of every process, prewarmed or not.
+- It subscribes to MetricKit and keeps each crash and hang report on disk
+  while RUM records under consent, at most 32 and none older than 7 days,
+  until `@libo11y/rum-react-native`'s `errors()` turns it into a record.
+  It keeps a report only when the report names its process (iOS 17 and
+  later) and that process wrote context by the time the report's payload
+  began, which it does only while RUM records under consent, so consent
+  covered the whole time the report may have happened in. It drops any other report, and one from before
+  recording was switched on. It remembers handled reports for 8 days, so
+  a report delivered again is not kept twice. Two reports alike, such as
+  two identical hangs, are kept apart by where they are in MetricKit's
+  payloads.
+- A report keeps only the stack of the thread MetricKit attributes it to.
+  MetricKit's earlier payloads are read off the module's creating thread,
+  and JavaScript reads the reports and the history through async
+  functions, at most 512 KiB of reports at a time, so the JavaScript
+  thread never waits on the disk.
+- It keeps the last 64 session and screen entries JavaScript writes, with
+  the process ID and start time, so a report from an earlier launch maps
+  to the session and screen it happened in. Every entry also carries when
+  its process first wrote under consent, so that time outlasts the entry
+  that set it.
+
+Everything lives under the app's `Application Support/libo11y`, which is
+excluded from backups. Revoking consent deletes the reports and the
+history, and the revoke returns once they are gone. A file it cannot
+delete is reported to JavaScript. The cleanup then stays pending on
+disk, or, when even that mark cannot be written, the recording flag is
+invalidated: the module keeps and reads back nothing, and recording
+cannot be switched on again until a retried cleanup deletes everything.
+
+The JavaScript looks the module up without importing anything native.
+An app binary built before the module, an Android build, a bare React
+Native app without Expo modules, and tests have no module, and the
+packages then work exactly as before, JavaScript only. That is what an
+over-the-air update running on an older binary gets.
+
 ## Status
 
 A preview. The package first ships in `ts/v0.4.0`, is published on npm at

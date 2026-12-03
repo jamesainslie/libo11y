@@ -221,7 +221,7 @@ export interface RumRuntime {
     breadcrumbs(): readonly string[];
     // (undocumented)
     readonly bus: RumBus;
-    emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody): void;
+    emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody, time?: number): boolean;
     // (undocumented)
     readonly gate: RecordingGate;
     ignored(url: string): boolean;
@@ -354,6 +354,7 @@ export interface SessionManager {
     current(): SessionState | undefined;
     decide(sessionId: string | undefined): SessionDecision;
     kept(): boolean;
+    recall(sessionId: string, kept: boolean): void;
     retain(reason: "error" | "frustration"): boolean;
     start(): Promise<void>;
     // (undocumented)
@@ -403,7 +404,9 @@ export type StorageChanges = Record<string, {
 export interface SummaryAccumulator {
     close(viewId: string): void;
     count(key: SummaryCountKey, n?: number): void;
-    flush(): void;
+    flush(): boolean;
+    late(view: SummaryView, seq: number, key: SummaryCountKey): boolean;
+    nextSeq(viewId: string): number | undefined;
     open(view: SummaryView): void;
     pin(viewId: string, pinned: boolean): void;
     // (undocumented)

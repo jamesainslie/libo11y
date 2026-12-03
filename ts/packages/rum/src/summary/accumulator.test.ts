@@ -141,3 +141,66 @@ test("a pinned closed view is not forgotten until it is unpinned", () => {
     "unpinned, it is forgotten again",
   );
 });
+
+test("nextSeq is the seq a tracked view's next summary will have", () => {
+  const acc = createSummaryAccumulator({
+    platform: "react_native",
+    emit: () => {},
+    now: () => 0,
+    visible: () => true,
+  });
+  assert.equal(acc.nextSeq("v0"), undefined);
+  acc.open(V0);
+  assert.equal(acc.nextSeq("v0"), 0);
+  acc.count("errors.custom");
+  acc.flush();
+  assert.equal(acc.nextSeq("v0"), 1);
+});
+
+test("late sends one summary of a view an earlier process showed, with only the one count", () => {
+  const got: Record<string, string | number>[] = [];
+  const acc = createSummaryAccumulator({
+    platform: "react_native",
+    emit: (a) => got.push(a),
+    now: () => 0,
+    visible: () => true,
+    context: () => ({ "o11y.rum.connection.effective": "4g" }),
+  });
+  acc.open(V0);
+  acc.late({ id: "old", name: "/projects/[id]", kind: "screen", sessionId: "s0" }, 3, "errors.crash");
+  assert.deepEqual(got, [
+    {
+      "o11y.rum.platform": "react_native",
+      "o11y.rum.view.id": "old",
+      "o11y.rum.view.name": "/projects/[id]",
+      "o11y.rum.view.kind": "screen",
+      "session.id": "s0",
+      "o11y.rum.summary.seq": 3,
+      "o11y.rum.summary.time_on_view": 0,
+      "o11y.rum.summary.errors.crash": 1,
+    },
+  ]);
+  const required = EVENTS.get(EVENT_RUM_VIEW_SUMMARY)?.required ?? [];
+  for (const key of required) assert.ok(key in (got[0] ?? {}), key);
+  // The current view is untouched: its first summary is still seq 0.
+  assert.equal(acc.nextSeq("v0"), 0);
+});
+
+test("late and flush say whether the pipeline took the summaries", () => {
+  let take = false;
+  const acc = createSummaryAccumulator({
+    platform: "web",
+    emit: () => take,
+    now: () => 0,
+    visible: () => true,
+  });
+  acc.open(V0);
+  acc.count("errors.crash");
+  assert.equal(acc.flush(), false);
+  assert.equal(acc.late(V0, 3, "errors.hang"), false);
+  take = true;
+  acc.count("errors.crash");
+  assert.equal(acc.flush(), true);
+  assert.equal(acc.flush(), true, "nothing to send is nothing refused");
+  assert.equal(acc.late(V0, 4, "errors.hang"), true);
+});

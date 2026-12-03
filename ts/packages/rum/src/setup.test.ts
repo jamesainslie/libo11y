@@ -1935,6 +1935,36 @@ test("addEventAttributes decorates only the named events, the caller's attribute
   );
 });
 
+test("an event with a time gets no current session, view, user or event attributes", async () => {
+  const h = harness();
+  open = await setupRumWith({ ...OPTS, consent: { initial: "granted" } }, h.deps);
+  const rt = runtimeOf(open);
+  assert.ok(rt);
+  open.rum.identify("user-now");
+  rt.addEventAttributes(["o11y.rum.error"], () => ({ "o11y.rum.replay.segment": 3 }));
+  const sessionId = rt.session.current()?.id;
+  rt.emit("o11y.rum.error", { "o11y.rum.error.type": "now" });
+  rt.emit(
+    "o11y.rum.error",
+    { "o11y.rum.error.type": "earlier", "session.id": sessionId ?? "" },
+    undefined,
+    undefined,
+    1_000,
+  );
+  rt.session.retain("error");
+  await open.forceFlush();
+  await until(
+    () => logRecords(h.transport).some((r) => r["o11y.rum.error.type"] === "earlier"),
+    "the errors",
+  );
+  const pick = (type: string) => {
+    const r = logRecords(h.transport).find((x) => x["o11y.rum.error.type"] === type);
+    return [r?.["user.id"], r?.["o11y.rum.view.id"] !== undefined, r?.["o11y.rum.replay.segment"]];
+  };
+  assert.deepEqual(pick("now"), ["user-now", true, 3]);
+  assert.deepEqual(pick("earlier"), [undefined, false, undefined]);
+});
+
 test("ignoreUrl adds a URL to RUM's own traffic until it is removed", async () => {
   const h = harness();
   open = await setupRumWith({ ...OPTS, consent: { initial: "granted" } }, h.deps);

@@ -79,7 +79,7 @@
 - [@libo11y/rum-tanstack-router](https://github.com/libo11y/libo11y/blob/main/ts/packages/rum-tanstack-router/README.md): TanStack Router adapter for
 - [@libo11y/rum](https://github.com/libo11y/libo11y/blob/main/ts/packages/rum/README.md): Real user monitoring (RUM) for browsers, built on
 - [@libo11y/server](https://github.com/libo11y/libo11y/blob/main/ts/packages/server/README.md): The libo11y server platform for TypeScript on Bun 1.3.13 and Node 24. It
-- [@libo11y/sourcemaps](https://github.com/libo11y/libo11y/blob/main/ts/packages/sourcemaps/README.md): Uploads JavaScript source maps to the libo11y RUM gateway (`o11yrum`). The
+- [@libo11y/sourcemaps](https://github.com/libo11y/libo11y/blob/main/ts/packages/sourcemaps/README.md): Uploads JavaScript source maps and iOS debug symbols (dSYMs) to the
 - [@libo11y/spec](https://github.com/libo11y/libo11y/blob/main/ts/packages/spec/README.md): The libo11y telemetry specification for TypeScript. It holds the attribute
 - [@libo11y/test](https://github.com/libo11y/libo11y/blob/main/ts/packages/test/README.md): The libo11y test harness for TypeScript, the counterpart of Go's
 - [@libo11y/web](https://github.com/libo11y/libo11y/blob/main/ts/packages/web/README.md): The libo11y browser platform for TypeScript. It binds
