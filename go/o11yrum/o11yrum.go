@@ -109,6 +109,12 @@ func NewHandler(opts ...Option) (*Handler, error) {
 	}
 	h.sinks = make([]Sink, len(s.sinks))
 	for i, sink := range s.sinks {
+		if otlp, ok := sink.(*OTLPSink); ok {
+			name := otlp.Name()
+			otlp.observeBatches(func(sig Signal, requests int, took time.Duration, err error) {
+				h.tel.sinkGroup(name, sig, requests, took, err)
+			})
+		}
 		h.sinks[i] = timedSink{Sink: sink, tel: h.tel}
 	}
 	h.configs = s.configs

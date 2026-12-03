@@ -8,6 +8,24 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
+### Added
+
+- `sinks.otlp.batch` turns on group commit for the OTLP sink: requests
+  that arrive within `max_delay` (default 5ms) share one export of up to
+  `max_records` (8192) records and `max_bytes` (4 MiB). Each request still
+  waits for its export's outcome, so a 200 still means the collector holds
+  the batch. Exports concatenate the requests' encoded bytes, over HTTP
+  and gRPC alike, so merging never decodes or re-encodes telemetry. When
+  the collector refuses a shared export's content, it is resent request
+  by request; other failures go to every request and are never resent.
+  A request that gave up before its export started is left out of it,
+  and an export that cannot start before its requests' deadlines fails
+  them with 503 rather than sending late. Off by default.
+- `o11yrum.sink.batch.requests` and `o11yrum.sink.batch.duration` record
+  each group-commit export's size in requests and its duration.
+
 ## [0.7.1] - 2026-12-03
 
 ### Changed
@@ -411,7 +429,8 @@ v0.4.0 or later.
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.7.1...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.8.0...HEAD
+[0.8.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.7.1...go/o11yrum/v0.8.0
 [0.7.1]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.7.0...go/o11yrum/v0.7.1
 [0.7.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.6.0...go/o11yrum/v0.7.0
 [0.6.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.2...go/o11yrum/v0.6.0

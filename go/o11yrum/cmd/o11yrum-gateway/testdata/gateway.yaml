@@ -99,3 +99,10 @@ sinks:
       X-Scope-OrgID: shop
     timeout: 5s
     compression: gzip
+    # Group commit: concurrent requests share one export, and each waits
+    # for its outcome. Off by default.
+    batch:
+      enabled: false
+      max_delay: 5ms
+      max_records: 8192
+      max_bytes: 4194304

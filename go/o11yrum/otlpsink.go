@@ -53,6 +53,9 @@ type OTLPSinkConfig struct {
 	Timeout time.Duration `yaml:"timeout"`
 	// Compression is "gzip" (the default) or "none".
 	Compression string `yaml:"compression"`
+	// Batch merges concurrent requests into shared exports (group
+	// commit). Off by default.
+	Batch BatchConfig `yaml:"batch"`
 }
 
 // validateFields checks the fields that do not depend on Endpoint.
@@ -69,6 +72,9 @@ func (c OTLPSinkConfig) validateFields() error {
 	}
 	if c.Timeout < 0 {
 		return errors.New("timeout must not be negative")
+	}
+	if err := c.Batch.validate(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -102,6 +108,10 @@ type OTLPSink struct {
 	grpcMD  metadata.MD
 	timeout time.Duration
 
+	// batch is nil unless Batch.Enabled: then concurrent requests share
+	// exports.
+	batch *batcher
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -110,6 +120,22 @@ var _ Sink = (*OTLPSink)(nil)
 
 // NewOTLPSink validates cfg and returns a sink for it.
 func NewOTLPSink(cfg OTLPSinkConfig) (*OTLPSink, error) {
+	s, err := newOTLPSink(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Batch.Enabled {
+		timeout := cfg.Timeout
+		if timeout == 0 {
+			timeout = defaultOTLPTimeout
+		}
+		s.batch = newBatcher(cfg.Batch, timeout, s.sendEncoded)
+	}
+	return s, nil
+}
+
+// newOTLPSink builds the sink's transport.
+func newOTLPSink(cfg OTLPSinkConfig) (*OTLPSink, error) {
 	if cfg.Endpoint == "" {
 		return nil, errors.New("o11yrum: otlp sink: endpoint is empty")
 	}
@@ -381,6 +407,10 @@ func newCollectorTransport() *http.Transport {
 // It is safe to call more than once; for a gRPC sink, exports after Close
 // fail.
 func (s *OTLPSink) Close() error {
+	if s.batch != nil {
+		// Open groups export before the connections close.
+		s.batch.close()
+	}
 	if s.client != nil {
 		s.client.CloseIdleConnections()
 	}
@@ -398,15 +428,72 @@ func (s *OTLPSink) Name() string { return "otlp" }
 // Export sends b to the collector. Any non-200 HTTP response or non-OK
 // gRPC status is returned as an error.
 func (s *OTLPSink) Export(ctx context.Context, b Batch) error {
+	if s.batch != nil {
+		return s.exportBatched(ctx, b)
+	}
 	if s.conn != nil {
 		return s.exportGRPC(ctx, b)
 	}
 	return s.exportHTTP(ctx, b)
 }
 
-func (s *OTLPSink) exportGRPC(ctx context.Context, b Batch) error {
+// exportBatched encodes b in the caller's goroutine and hands it to group
+// commit, which shares one export with the requests around it.
+func (s *OTLPSink) exportBatched(ctx context.Context, b Batch) error {
+	m, err := encodeBatch(b)
+	if err != nil {
+		return err
+	}
+	rejected, err := s.batch.export(ctx, b.Signal, m)
+	if err != nil {
+		return err
+	}
+	recordSinkPartial(ctx, rejected)
+	return nil
+}
+
+// encodeBatch encodes b as an OTLP export request.
+func encodeBatch(b Batch) (batchMember, error) {
+	var (
+		m   batchMember
+		err error
+	)
+	switch b.Signal {
+	case SignalTraces:
+		m.records = b.Traces.SpanCount()
+		m.body, err = ptraceotlp.NewExportRequestFromTraces(b.Traces).MarshalProto()
+	case SignalLogs:
+		m.records = b.Logs.LogRecordCount()
+		m.body, err = plogotlp.NewExportRequestFromLogs(b.Logs).MarshalProto()
+	default:
+		return m, fmt.Errorf("signal %q is not exported", b.Signal)
+	}
+	if err != nil {
+		return m, fmt.Errorf("encoding the batch: %w", err)
+	}
+	return m, nil
+}
+
+// observeBatches has rec record every group-commit export, replacing any
+// earlier observer. It does nothing without batching.
+func (s *OTLPSink) observeBatches(rec batchObserver) {
+	if s.batch != nil {
+		s.batch.observe.Store(&rec)
+	}
+}
+
+// sendEncoded delivers one encoded export request over the sink's
+// transport and returns the collector's partial-success rejections.
+func (s *OTLPSink) sendEncoded(ctx context.Context, sig Signal, body []byte) (int64, error) {
+	if s.conn != nil {
+		return s.sendGRPC(ctx, sig, body)
+	}
+	return s.sendHTTP(ctx, sig, body)
+}
+
+// grpcContext bounds ctx by the sink's timeout and adds its metadata.
+func (s *OTLPSink) grpcContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
 	if len(s.grpcMD) > 0 {
 		if existing, ok := metadata.FromOutgoingContext(ctx); ok {
 			merged := existing.Copy()
@@ -418,6 +505,12 @@ func (s *OTLPSink) exportGRPC(ctx context.Context, b Batch) error {
 			ctx = metadata.NewOutgoingContext(ctx, s.grpcMD)
 		}
 	}
+	return ctx, cancel
+}
+
+func (s *OTLPSink) exportGRPC(ctx context.Context, b Batch) error {
+	ctx, cancel := s.grpcContext(ctx)
+	defer cancel()
 	var (
 		rejected int64
 		err      error
@@ -446,32 +539,38 @@ func (s *OTLPSink) exportGRPC(ctx context.Context, b Batch) error {
 }
 
 func (s *OTLPSink) exportHTTP(ctx context.Context, b Batch) error {
-	var (
-		body []byte
-		err  error
-		path string
-	)
-	switch b.Signal {
+	m, err := encodeBatch(b)
+	if err != nil {
+		return err
+	}
+	rejected, err := s.sendHTTP(ctx, b.Signal, m.body)
+	if err != nil {
+		return err
+	}
+	recordSinkPartial(ctx, rejected)
+	return nil
+}
+
+// sendHTTP posts one encoded export request to the collector.
+func (s *OTLPSink) sendHTTP(ctx context.Context, sig Signal, body []byte) (int64, error) {
+	var path string
+	switch sig {
 	case SignalTraces:
 		path = "/v1/traces"
-		body, err = ptraceotlp.NewExportRequestFromTraces(b.Traces).MarshalProto()
 	case SignalLogs:
 		path = "/v1/logs"
-		body, err = plogotlp.NewExportRequestFromLogs(b.Logs).MarshalProto()
 	default:
-		return fmt.Errorf("signal %q is not exported", b.Signal)
+		return 0, fmt.Errorf("signal %q is not exported", sig)
 	}
-	if err != nil {
-		return fmt.Errorf("encoding the batch: %w", err)
-	}
+	var err error
 	if s.gzip {
 		if body, err = sinkGzip.compress(body); err != nil {
-			return fmt.Errorf("compressing the batch: %w", err)
+			return 0, fmt.Errorf("compressing the batch: %w", err)
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.base+path, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for k, v := range s.headers {
 		req.Header.Set(k, v)
@@ -485,18 +584,18 @@ func (s *OTLPSink) exportHTTP(ctx context.Context, b Batch) error {
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxCollectorResponse+1))
 	if resp.StatusCode != http.StatusOK {
-		return classifyHTTPStatus(resp, time.Now())
+		return 0, classifyHTTPStatus(resp, time.Now())
 	}
 	if err != nil {
-		return fmt.Errorf("reading collector response: %w", err)
+		return 0, fmt.Errorf("reading collector response: %w", err)
 	}
 	if len(respBody) > maxCollectorResponse {
-		return &sinkRejectError{
+		return 0, &sinkRejectError{
 			msg:    fmt.Sprintf("collector response exceeds %d bytes", maxCollectorResponse),
 			status: http.StatusInternalServerError,
 		}
@@ -509,32 +608,31 @@ func (s *OTLPSink) exportHTTP(ctx context.Context, b Batch) error {
 			respBody, err = gunzip(respBody, maxCollectorResponse)
 			if err != nil {
 				if errors.Is(err, errDecompressedTooLarge) {
-					return &sinkRejectError{
+					return 0, &sinkRejectError{
 						msg:    fmt.Sprintf("collector gzip response exceeds %d bytes", maxCollectorResponse),
 						status: http.StatusInternalServerError,
 					}
 				}
-				return &sinkRejectError{
+				return 0, &sinkRejectError{
 					msg:    "collector returned invalid gzip response",
 					status: http.StatusInternalServerError,
 				}
 			}
 		}
 	default:
-		return &sinkRejectError{
+		return 0, &sinkRejectError{
 			msg:    "collector returned unsupported content encoding",
 			status: http.StatusInternalServerError,
 		}
 	}
-	rejected, err := parseHTTPPartialSuccess(b.Signal, resp.Header.Get("Content-Type"), respBody)
+	rejected, err := parseHTTPPartialSuccess(sig, resp.Header.Get("Content-Type"), respBody)
 	if err != nil {
-		return &sinkRejectError{
+		return 0, &sinkRejectError{
 			msg:    "collector returned invalid OTLP response",
 			status: http.StatusInternalServerError,
 		}
 	}
-	recordSinkPartial(ctx, rejected)
-	return nil
+	return rejected, nil
 }
 
 // classifyHTTPStatus maps a non-200 OTLP/HTTP response: 429, 502, 503 and
@@ -555,9 +653,9 @@ func classifyHTTPStatus(resp *http.Response, now time.Time) error {
 			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), now),
 		}
 	case http.StatusRequestEntityTooLarge:
-		return &sinkRejectError{msg: msg, status: http.StatusRequestEntityTooLarge}
+		return &sinkRejectError{msg: msg, status: http.StatusRequestEntityTooLarge, content: true}
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
-		return &sinkRejectError{msg: msg, status: http.StatusBadRequest}
+		return &sinkRejectError{msg: msg, status: http.StatusBadRequest, content: true}
 	default:
 		return &sinkRejectError{msg: msg, status: http.StatusInternalServerError}
 	}
@@ -653,6 +751,7 @@ func classifyGRPCError(err error) error {
 				msg:      msg,
 				status:   http.StatusRequestEntityTooLarge,
 				grpcCode: code,
+				content:  true,
 			}
 		}
 		return &sinkRejectError{
@@ -665,6 +764,7 @@ func classifyGRPCError(err error) error {
 			msg:      msg,
 			status:   http.StatusBadRequest,
 			grpcCode: code,
+			content:  true,
 		}
 	default:
 		return &sinkRejectError{
