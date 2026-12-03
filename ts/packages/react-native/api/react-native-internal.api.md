@@ -125,7 +125,7 @@ export interface Libo11yNative {
     prewarmed(): boolean;
     processStart(): number | undefined;
     recordContext(entry: NativeContextEntry): void;
-    setRecording(on: boolean): void;
+    setRecording(on: boolean): Promise<void>;
 }
 
 // @public
@@ -154,6 +154,7 @@ export interface NativeContextEntry {
     readonly late?: boolean;
     readonly pid?: number;
     readonly processStart?: number;
+    readonly report?: string;
     readonly seq: number;
     // (undocumented)
     readonly sessionId: string;

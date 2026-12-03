@@ -106,7 +106,7 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
     name: "errors",
     // RUM erases its storage on a denied start and on every revoke, also when this collector is not
     // running (remote configuration switched it off): the native module then stops keeping reports
-    // and deletes what it holds.
+    // and deletes what it holds, and the erase waits until it has.
     ...(env.native === undefined ? {} : { clear: () => env.native?.setRecording(false) }),
     start(rt: RumRuntime) {
       let stopped = false;

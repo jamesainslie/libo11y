@@ -16,7 +16,8 @@ export interface FakeNativeModuleOptions {
 export interface FakeNativeModule {
   abi(): number;
   processStart(): unknown;
-  setRecording(on: boolean): void;
+  /** Synchronous here; a test may replace it with an async function, as in the module. */
+  setRecording(on: boolean): void | Promise<void>;
   recordContext(json: string): void;
   /** An async function, as in the module. */
   contextHistory(): Promise<string>;

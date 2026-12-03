@@ -273,8 +273,8 @@ test("a report maps to the last context its own process wrote before it ended, b
   assert.equal(at({ pid: 40, end: 600_000 }), "b", "the pid's entries up to the report");
   assert.equal(
     at({ pid: 41, end: 20_000 }),
-    "c",
-    "a report time before the process's first entry still maps to that process",
+    undefined,
+    "a report before the process's first entry has no context of its own",
   );
   assert.equal(at({ pid: 40, end: 6_000_000 }), "reused-pid", "a reused pid maps to the later process");
   assert.equal(at({ pid: 77, end: 600_000 }), undefined, "a process that wrote nothing is not attributed");
@@ -282,6 +282,17 @@ test("a report maps to the last context its own process wrote before it ended, b
     at({ pid: 99, end: 9_500_000 }),
     undefined,
     "the current process is never the one that crashed",
+  );
+});
+
+test("a report maps to the context at or before its end, not a screen opened just after", () => {
+  const history = [
+    entry({ at: 1_000_000, pid: 50, processStart: 990_000, viewId: "hung" }),
+    entry({ at: 1_601_000, pid: 50, processStart: 990_000, viewId: "opened-after" }),
+  ];
+  assert.equal(
+    attributeReport({ id: "h", kind: "hang", begin: 0, end: 1_600_000, pid: 50 }, history, 9_000_000)?.viewId,
+    "hung",
   );
 });
 
@@ -661,7 +672,7 @@ test("a hang this process reports while it runs counts in the screen it happened
     id: "h-now",
     kind: "hang",
     begin: TIME_ORIGIN,
-    end: TIME_ORIGIN + 50,
+    end: TIME_ORIGIN + 1_000,
     pid: 99,
     hangSeconds: 2,
     callStackTree: HANG_TREE,
@@ -825,4 +836,111 @@ test("a report of an earlier launch carries none of this launch's user or event 
   const [rec] = h.events("o11y.rum.error");
   assert.ok(rec);
   assert.equal(rec["user.id"], undefined);
+});
+
+test("reports of many earlier sessions each keep their session's decision", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const h = await start(raw);
+  await h.idle();
+  for (let i = 1; i <= 6; i++) {
+    raw.history.push(
+      entry({
+        at: TIME_ORIGIN - 60_000,
+        pid: 40 + i,
+        processStart: TIME_ORIGIN - 90_000,
+        sessionId: `s-${i}`,
+        kept: true,
+      }),
+    );
+    raw.diagnostics.push(crash({ id: `c${i}`, pid: 40 + i, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  }
+  pollNow();
+  await h.idle();
+  assert.equal(h.events("o11y.rum.error").length, 6);
+  assert.deepEqual(raw.diagnostics, []);
+});
+
+test("a report whose record the pipeline dropped is not acknowledged", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const native = libo11yNativeFrom(raw);
+  assert.ok(native);
+  const h = await harness(
+    {
+      consent: { initial: "granted" },
+      attrReplacer: (key, value) => {
+        if (key === "o11y.rum.error.binary_images") throw new Error("replacer");
+        return [key, value];
+      },
+      rum: {
+        sessionSampleRate: 1,
+        collectors: [errorsWith(errorsEnv(native), { nativePollMillis: [0, LATER] })],
+      },
+    },
+    { timeOrigin: TIME_ORIGIN },
+  );
+  open = h;
+  await h.idle();
+  raw.history.push(
+    entry({
+      at: TIME_ORIGIN - 60_000,
+      pid: 40,
+      processStart: TIME_ORIGIN - 90_000,
+      sessionId: h.telemetry.rum.sessionId() ?? "",
+      viewId: "v-old",
+    }),
+  );
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await h.idle();
+  assert.deepEqual(h.events("o11y.rum.error"), []);
+  assert.equal(raw.diagnostics.length, 1, "acknowledged though its record never reached export");
+  assert.deepEqual(
+    h.events("o11y.rum.view.summary").filter((s) => s["o11y.rum.view.id"] === "v-old"),
+    [],
+    "counted though its record was dropped",
+  );
+});
+
+test("a report tried again is not counted again", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const { h, session } = await startWithOld(raw);
+  // An earlier attempt counted report c (its late entry), then its acknowledgement was lost.
+  raw.history.push(
+    entry({
+      at: TIME_ORIGIN - 10_000,
+      pid: 99,
+      processStart: TIME_ORIGIN,
+      sessionId: session,
+      viewId: "v-old",
+      seq: 3,
+      late: true,
+      report: "c",
+    }),
+  );
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await h.idle();
+  assert.equal(h.events("o11y.rum.error").length, 1);
+  assert.deepEqual(
+    h.events("o11y.rum.view.summary").filter((s) => s["o11y.rum.view.id"] === "v-old"),
+    [],
+  );
+  assert.deepEqual(raw.diagnostics, []);
+});
+
+test("a revoke returns once the module deleted what it holds", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const off = raw.setRecording.bind(raw);
+  // The module deletes on its own queue, a moment after the call.
+  raw.setRecording = (on) =>
+    new Promise<void>((resolve) =>
+      setTimeout(() => {
+        off(on);
+        resolve();
+      }, 20),
+    );
+  const { h } = await startWithOld(raw);
+  await h.telemetry.consent.revoke();
+  assert.equal(raw.recording, false);
+  assert.deepEqual(raw.history, []);
 });

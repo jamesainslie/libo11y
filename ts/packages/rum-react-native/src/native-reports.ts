@@ -4,16 +4,17 @@
  * MetricKit reports a crash, or a hang, to the app on a later launch, and a hang sometimes while
  * its process still runs. The native module keeps a report on disk only while RUM records under
  * consent (setRecording), and only when it names its process (iOS 17 and later) and that process
- * wrote context under consent. This file turns each report into one o11y.rum.error record and
- * acknowledges it once delivery took the record, or once it decided to drop it.
+ * wrote context under consent by the time the report's payload ended. This file turns each report
+ * into one o11y.rum.error record and acknowledges it once the pipeline took the record and a flush
+ * exported it, or once it decided to drop it. A report tried again is counted once.
  *
  * Attribution. While RUM runs, every change of session, screen, screen name or whether the session
  * is kept, and every hide (after its summaries went out), writes the current context through the
  * module: session, view, the seq the view's next summary would have, whether the session is kept,
  * service.version and the update ID, with the time. The module adds the process ID and start and
  * keeps the last 64 entries. A report maps to the last entry its own process wrote (by process
- * ID). A report without a process ID, or whose process wrote no context, is dropped: nothing
- * shows that process recorded under consent. A crash is never this process's; a hang may be. The
+ * ID) at or before its payload ended. A report without a process ID, or whose process wrote no
+ * context by then, is dropped: nothing shows that process recorded under consent when it happened. A crash is never this process's; a hang may be. The
  * native crash a fatal JavaScript error causes (RCTFatal) is dropped when that process marked its
  * context fatal, because errors() recorded the JavaScript error already.
  *
@@ -53,7 +54,7 @@ export { nativeStack } from "./native-stack.ts";
  * them again every last of these.
  */
 export const POLL_MILLIS: readonly number[] = [0, 15_000, 60_000];
-/** How far after a report's payload end an entry may still be its context (payload times are coarse). */
+/** How far after a report's payload end its process may have started (clocks differ a little). */
 const SLACK_MILLIS = 60_000;
 
 /** Mach exception names by type (mach/exception_types.h). */
@@ -137,11 +138,12 @@ export function describeDiagnostic(d: NativeDiagnostic): DescribedDiagnostic {
 }
 
 /**
- * The context a report happened in: the last entry its own process wrote before the report's
- * payload ended, else its first, by process ID. A process ID is reused, so the process is the
- * latest one with that ID that started before the end. A report without a process ID maps to
- * nothing. A crash is never about the current process (currentStart); a hang may be. Late entries
- * name no context.
+ * The context a report happened in: the last entry its own process wrote at or before the
+ * report's payload ended, by process ID. A process ID is reused, so the process is the latest one
+ * with that ID that started before the end; only that choice allows for clock slack. A report
+ * without a process ID, or whose process wrote nothing by then, maps to nothing: nothing shows
+ * that process recorded under consent when it happened. A crash is never about the current
+ * process (currentStart); a hang may be. Late entries name no context.
  */
 export function attributeReport(
   d: NativeDiagnostic,
@@ -162,7 +164,7 @@ export function attributeReport(
   );
   const start = starts.length === 0 ? undefined : Math.max(...starts);
   const proc = start === undefined ? own : own.filter((e) => e.processStart === start);
-  return latest(proc.filter((e) => e.at <= d.end + SLACK_MILLIS)) ?? latest(proc);
+  return latest(proc.filter((e) => e.at <= d.end));
 }
 
 /**
@@ -211,7 +213,7 @@ export interface NativeReports {
 export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): NativeReports {
   const { native } = deps;
   const currentStart = native.processStart();
-  native.setRecording(true);
+  void native.setRecording(true);
 
   let last = "";
   const write = (fatal = false): void => {
@@ -238,7 +240,11 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
 
   /** The next seq of each earlier view this launch sent a late summary for. */
   const lateSeq = new Map<string, number>();
-  /** Records one report. False when it is dropped on purpose; a throw leaves it for the next poll. */
+  /**
+   * Records one report. False when it is dropped on purpose; a throw, as when the pipeline did not
+   * take the record, leaves it for the next poll. Its count is made once: a late entry names the
+   * report, and a report tried again after one is not counted again.
+   */
   const record = (d: NativeDiagnostic, history: readonly NativeContextEntry[]): boolean => {
     const entry = attributeReport(d, history, currentStart);
     // No process ID, or one with no context: nothing shows that process recorded under consent.
@@ -249,7 +255,7 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
     const time = Math.min(now, Math.max(d.end, entry.at));
     if (entry.sessionId === rt.session.current()?.id) rt.session.retain("error");
     else if (entry.kept !== undefined) rt.session.recall(entry.sessionId, entry.kept);
-    rt.emit(
+    const taken = rt.emit(
       EVENT_RUM_ERROR,
       {
         [ATTR_RUM_ERROR_SOURCE]: described.source,
@@ -278,10 +284,15 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       undefined,
       time,
     );
+    if (!taken) throw new Error("the record did not reach the log export");
+    if (history.some((e) => e.late === true && e.report === d.id)) return true;
     const key = `errors.${described.source}` as const;
+    const view = { viewId: entry.viewId, viewName: entry.viewName, viewKind: entry.viewKind };
     // A hang of this process in the screen still current counts in that screen's own summary.
     if (entry.processStart === currentStart && entry.viewId === rt.views.current()?.id) {
       rt.summary.count(key);
+      const seq = rt.summary.nextSeq(entry.viewId) ?? 0;
+      native.recordContext({ at: now, sessionId: entry.sessionId, ...view, seq, late: true, report: d.id });
       return true;
     }
     // The view's latest seq: its process's entries, a late summary a launch sent, and this
@@ -291,8 +302,14 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       .reduce((m, e) => Math.max(m, e.seq), entry.seq);
     const seq = Math.max(written, lateSeq.get(entry.viewId) ?? 0, rt.summary.nextSeq(entry.viewId) ?? 0);
     lateSeq.set(entry.viewId, seq + 1);
-    const view = { viewId: entry.viewId, viewName: entry.viewName, viewKind: entry.viewKind };
-    native.recordContext({ at: now, sessionId: entry.sessionId, ...view, seq: seq + 1, late: true });
+    native.recordContext({
+      at: now,
+      sessionId: entry.sessionId,
+      ...view,
+      seq: seq + 1,
+      late: true,
+      report: d.id,
+    });
     rt.summary.late(
       {
         id: entry.viewId,
@@ -385,7 +402,7 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       // A revoke closes the gate before the collectors stop: the module stops keeping reports and
       // deletes what it holds. A shutdown or remote configuration leaves it recording; errors()'s
       // clear switches it off on a revoke or a denied start when the collector is not running.
-      if (!rt.gate.recording()) native.setRecording(false);
+      if (!rt.gate.recording()) void native.setRecording(false);
     },
     fatal() {
       if (!stopped) write(true);

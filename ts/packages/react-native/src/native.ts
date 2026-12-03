@@ -8,8 +8,8 @@
  * The lookup reads globalThis.expo.modules, the object Expo's requireOptionalNativeModule returns,
  * so this file imports neither expo-modules-core nor react-native. A module of another ABI version
  * is ignored. Every call is guarded: a native failure becomes undefined or an empty list, never a
- * throw into the app. The two reads are async functions, so the module reads its files off the
- * JavaScript thread.
+ * throw into the app. The two reads and setRecording are async functions, so the module reads and
+ * deletes its files off the JavaScript thread, and a caller can wait for the deletion.
  */
 import { diag } from "@opentelemetry/api";
 
@@ -45,6 +45,8 @@ export interface NativeContextEntry {
    * It names no context of its own, and attribution skips it.
    */
   readonly late?: boolean;
+  /** On a late entry, the report it counted, so a report tried again is not counted twice. */
+  readonly report?: string;
 }
 
 /** A crash or hang report MetricKit delivered, as the module keeps it. */
@@ -89,9 +91,10 @@ export interface Libo11yNative {
   prewarmed(): boolean;
   /**
    * Whether the module keeps MetricKit reports: on while RUM records under consent. Off also
-   * deletes the reports and the context history it holds.
+   * deletes the reports and the context history it holds. Resolves once the module did, off the
+   * JavaScript thread. Never rejects.
    */
-  setRecording(on: boolean): void;
+  setRecording(on: boolean): Promise<void>;
   /** Appends one context entry; the module adds the process ID and start and keeps the last 64. */
   recordContext(entry: NativeContextEntry): void;
   /** The context history. The module reads it off the JavaScript thread. */
@@ -105,12 +108,15 @@ export interface Libo11yNative {
   acknowledgeDiagnostics(ids: readonly string[]): void;
 }
 
-/** The module's raw JavaScript interface: JSON strings in and out. The reads are async functions. */
+/**
+ * The module's raw JavaScript interface: JSON strings in and out. The reads and setRecording are
+ * async functions.
+ */
 interface RawModule {
   abi(): unknown;
   processStart(): unknown;
   prewarmed(): unknown;
-  setRecording(on: boolean): void;
+  setRecording(on: boolean): unknown;
   recordContext(json: string): void;
   contextHistory(): unknown;
   pendingDiagnostics(): unknown;
@@ -196,6 +202,7 @@ function contextEntry(v: unknown): NativeContextEntry | undefined {
     ...(v.fatal === true ? { fatal: true } : {}),
     ...(typeof v.kept === "boolean" ? { kept: v.kept } : {}),
     ...(v.late === true ? { late: true } : {}),
+    ...(isString(v.report) ? { report: v.report } : {}),
   } as NativeContextEntry;
 }
 
@@ -231,7 +238,9 @@ function bridge(m: RawModule): Libo11yNative {
       return guard("prewarmed", false, () => m.prewarmed() === true);
     },
     setRecording(on) {
-      guard("setRecording", undefined, () => m.setRecording(on));
+      return guardAsync("setRecording", undefined, async () => {
+        await m.setRecording(on);
+      });
     },
     recordContext(entry) {
       guard("recordContext", undefined, () => m.recordContext(JSON.stringify(entry)));

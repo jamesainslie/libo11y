@@ -240,9 +240,9 @@ current user ID. While RUM runs, every change of session, screen, screen
 name or whether the session is kept, and every move to the background,
 writes them to a small history file through the module, which adds the
 process ID and start time. A report maps to the last entry its own
-process wrote. A report without a process ID, or whose process wrote no
-entry, is dropped, because nothing shows that process recorded under
-consent. A fatal JavaScript error marks its entry, so the native crash
+process wrote at or before the report's time. A report without a process
+ID, or whose process wrote no entry by then, is dropped, because nothing
+shows that process recorded under consent when it happened. A fatal JavaScript error marks its entry, so the native crash
 React Native raises for it (`RCTFatal`) is not reported a second time.
 The error also counts in a view summary of that screen, so the gateway's
 error metrics include it for every consented session: in the screen's
@@ -263,8 +263,12 @@ twice.
 A report of an earlier session keeps the decision that session had: it
 is sent when the session was kept, and when sampling left it out it is
 not sent but still counted in the summary. A report is acknowledged, and
-deleted from the module, once its record reached delivery or its retry
-queue, so a crash before the export does not lose it. The module reads
+deleted from the module, once the pipeline took its record and a flush
+exported it to delivery or its retry queue, so a crash before the export
+does not lose it. A report whose record the pipeline dropped, as a
+failing `attrReplacer` does, stays for the next read, and a report read
+again is counted only once. Revoking consent returns once the module has
+deleted what it holds. The module reads
 its reports when `errors()` starts, 15 and 60 seconds later, then every
 minute while RUM records, because MetricKit delivers a moment after
 launch and sometimes later.

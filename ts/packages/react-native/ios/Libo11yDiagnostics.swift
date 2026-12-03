@@ -8,9 +8,9 @@ import MetricKit
 /// - `recording`: present while RUM records under consent, holding when recording was switched on
 ///   (epoch milliseconds). Without it, reports are dropped as they arrive, and so is a report whose
 ///   payload ended before that time. A report is kept only when it names its process (iOS 17 and
-///   later) and `context.json` holds an entry that process wrote, which it does only while RUM
-///   records under consent; any other report is dropped, because nothing shows its process had
-///   consent. Switching it off also deletes the reports, the history and the tombstones.
+///   later) and `context.json` holds an entry that process wrote at or before the payload ended,
+///   which it does only while RUM records under consent; any other report is dropped, because
+///   nothing shows its process had consent when it happened. Switching it off also deletes the reports, the history and the tombstones.
 /// - `acknowledged.json`: the IDs of the reports JavaScript acknowledged in the last 8 days, so a
 ///   report MetricKit delivers again (pastDiagnosticPayloads) is not kept twice.
 /// - `diagnostics/<id>.json`: one file per report, id the SHA-256 of MetricKit's JSON for it and of
@@ -70,8 +70,10 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
 
   // MARK: JavaScript
 
+  /// Runs on the module's async function queue, not the JavaScript thread, and returns once done,
+  /// so JavaScript can wait for the deletion a revoke needs.
   func setRecording(_ on: Bool) {
-    queue.async { [self] in
+    queue.sync {
       guard let root = root, let flag = recordingFile else { return }
       if on {
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -192,13 +194,14 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
     (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
   }
 
-  /// The start times of the processes that wrote context, by process ID: the processes that
-  /// recorded under consent. An entry without a start counts as one from any time.
-  private func consentedProcesses() -> [Int: [Double]] {
-    var out: [Int: [Double]] = [:]
+  /// The context entries of the processes that recorded under consent, by process ID: each
+  /// entry's process start and when it was written. An entry without a start counts as one from
+  /// any time.
+  private func consentedProcesses() -> [Int: [(start: Double, at: Double)]] {
+    var out: [Int: [(start: Double, at: Double)]] = [:]
     for entry in readHistory() {
-      guard let pid = entry["pid"] as? Int else { continue }
-      out[pid, default: []].append(entry["processStart"] as? Double ?? 0)
+      guard let pid = entry["pid"] as? Int, let at = entry["at"] as? Double else { continue }
+      out[pid, default: []].append((start: entry["processStart"] as? Double ?? 0, at: at))
     }
     return out
   }
@@ -230,9 +233,11 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
         // A payload that ended before recording was switched on is about a process without consent.
         if end < since { continue }
         let keep = { (report: [String: Any], json: Data, occurrence: String) in
-          // Only a report whose process wrote context, by its ID, is known to have had consent.
+          // Only a report whose process wrote context, by its ID, at or before the payload ended
+          // is known to have had consent when it happened. The slack allows only for clocks in
+          // telling the process apart from an earlier one with its ID.
           guard let pid = report["pid"] as? Int,
-            consented[pid]?.contains(where: { $0 <= end + Self.slackMillis }) == true
+            consented[pid]?.contains(where: { $0.start <= end + Self.slackMillis && $0.at <= end }) == true
           else { return }
           self.write(report, json: json, occurrence: occurrence, in: dir, skipping: acknowledged)
         }
