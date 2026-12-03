@@ -227,7 +227,7 @@ JAVA_RELEASE_VERSION ?= v0.2.0
 # o11yrum-release-check.sh validates and the release workflow requires to
 # match the tag. Moves only in a release commit, together with the
 # script's default and a dated go/o11yrum/CHANGELOG.md section.
-O11YRUM_RELEASE_VERSION ?= v0.6.0
+O11YRUM_RELEASE_VERSION ?= v0.7.0
 
 # The o11ymcp MCP server module's own version line (go/o11ymcp/vX.Y.Z),
 # which o11ymcp-release-check.sh validates and the release workflow
@@ -238,7 +238,7 @@ O11YMCP_RELEASE_VERSION ?= v0.1.0
 # The ops pack version (ops/vX.Y.Z), which ops-release-check.sh validates
 # against ops/internal/version/version.go, ops/CHANGELOG.md and the
 # runbook links in the generated rules. Moves only in a release commit.
-OPS_RELEASE_VERSION ?= v0.1.1
+OPS_RELEASE_VERSION ?= v0.2.0
 
 # Validate the Zig package at ZIG_RELEASE_VERSION as an external consumer
 # fetches and runs it against an in-process OTLP receiver.
