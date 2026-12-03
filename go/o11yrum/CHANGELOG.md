@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-03
+
 ### Changed
 
 - The OTLP sink compresses batches with pooled gzip writers at
@@ -27,6 +29,12 @@ adheres to [Semantic Versioning](https://semver.org/).
   the body is read.
 - Gzip headers written by the sink and the replay store carry no
   modification time, as before.
+- Stack trace parsing matches V8 and Gecko frame lines without regular
+  expressions. A production profile at about 1,400 requests a second put
+  19% of the gateway's CPU in symbolication, most of it in the regexp
+  backtracker. The matchers capture exactly what the expressions did,
+  which a table and a differential fuzz test check against the
+  expressions.
 
 ## [0.7.0] - 2026-12-03
 
@@ -403,7 +411,8 @@ v0.4.0 or later.
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.7.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.7.1...HEAD
+[0.7.1]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.7.0...go/o11yrum/v0.7.1
 [0.7.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.6.0...go/o11yrum/v0.7.0
 [0.6.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.2...go/o11yrum/v0.6.0
 [0.5.2]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.1...go/o11yrum/v0.5.2
