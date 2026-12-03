@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
 ### Added
 
 - `POST /_o11y/v1/dsyms?service=` accepts a dSYM's Mach-O DWARF file, thin
@@ -355,7 +357,8 @@ v0.4.0 or later.
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.2...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.6.0...HEAD
+[0.6.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.2...go/o11yrum/v0.6.0
 [0.5.2]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.1...go/o11yrum/v0.5.2
 [0.5.1]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.0...go/o11yrum/v0.5.1
 [0.5.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.4.0...go/o11yrum/v0.5.0

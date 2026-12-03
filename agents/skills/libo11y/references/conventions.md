@@ -11,7 +11,7 @@ Every libo11y SDK enforces three tier-0 resource attributes at startup (`strict_
 - `service.version`: recommended; falls back to `0.0.0-unknown` when unset and no build info is available.
 - `service.instance.id`: derived deterministically as UUIDv5 from Kubernetes pod UID (or `<namespace>/<pod name>`) when present in `OTEL_RESOURCE_ATTRIBUTES`, else random UUIDv4.
 
-Every resource carries the specification schema URL (`https://schemas.o11y.ing/libo11y/1.3.0` on spec 1.3.0).
+Every resource carries the specification schema URL (`https://schemas.o11y.ing/libo11y/1.4.0` on spec 1.4.0).
 
 ## Naming rules
 

@@ -3,7 +3,7 @@ module github.com/libo11y/libo11y/go/o11ysql
 go 1.26.0
 
 require (
-	github.com/libo11y/libo11y/go v0.5.1
+	github.com/libo11y/libo11y/go v0.6.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
