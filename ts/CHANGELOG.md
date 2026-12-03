@@ -11,6 +11,8 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
 ### Added
 
 - `@libo11y/react-native`: the libo11y native module, an Expo module for
@@ -1204,7 +1206,8 @@ with the exact `npm install` URLs. Every package now implements spec
   protobuf. `decodeOtlpProtobuf` and `normalizeOtlp` decode and compare
   bodies directly.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/ts/v0.6.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/ts/v0.7.0...HEAD
+[0.7.0]: https://github.com/libo11y/libo11y/compare/ts/v0.6.0...ts/v0.7.0
 [0.6.0]: https://github.com/libo11y/libo11y/compare/ea0823e97a5f878b60622e257f143dbd259c4bc4...ts/v0.6.0
 [0.5.0]: https://github.com/libo11y/libo11y/compare/ts/v0.4.0...ea0823e97a5f878b60622e257f143dbd259c4bc4
 [0.4.0]: https://github.com/libo11y/libo11y/compare/ts/v0.3.0...ts/v0.4.0

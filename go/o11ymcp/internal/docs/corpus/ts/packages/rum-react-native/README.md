@@ -392,8 +392,8 @@ every `onPress`, which would put RUM inside every press of the app.
 ## Status
 
 A preview. The package first ships in `ts/v0.6.0`, is published on npm at
-`0.6.0` (and attached as a tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)),
+`0.7.0` (and attached as a tarball to the
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)),
 and its API can change in a minor release. Errors, taps and the Expo
 Router adapter [`@libo11y/rum-expo-router`](../rum-expo-router) ship with
 it. Native crashes and hangs on iOS and the native app start come with

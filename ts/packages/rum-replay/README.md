@@ -15,9 +15,9 @@ npm install @libo11y/rum @libo11y/rum-replay
 ## Status
 
 The package first ships in `ts/v0.4.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.6.0` (also attached as a
+the same version, and is published on npm at `0.7.0` (also attached as a
 tarball to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)).
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0)).
 
 The RUM gateway stores what it uploads from `go/o11yrum/v0.2.0` on, once
 an app enables replay; see

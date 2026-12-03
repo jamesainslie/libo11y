@@ -38,12 +38,10 @@ in `ts/v0.4.0`, and `@libo11y/rum-react-native` and
 `@libo11y/rum-expo-router` first ship in `ts/v0.6.0` (`ts/v0.5.0` was
 never published). `@libo11y/react-native`, `@libo11y/rum-react-native` and
 `@libo11y/rum-expo-router` are previews: their
-APIs can change in a minor release. Fourteen packages are published on npm
-at `0.6.0`, and all fifteen are attached as tarballs to the
-[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)
-(including `@libo11y/rum-expo-router`, which installs from there until its
-first manual npm publish).
-Every package implements spec 1.3.0.
+APIs can change in a minor release. All fifteen packages are published on
+npm at `0.7.0` and attached as tarballs to the
+[`ts/v0.7.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.7.0).
+Every package implements spec 1.4.0.
 [docs/PARITY.md](../docs/PARITY.md) compares every capability with Go.
 
 ## Install
