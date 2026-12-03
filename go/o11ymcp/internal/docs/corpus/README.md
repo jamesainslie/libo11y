@@ -194,8 +194,8 @@ forwards it to your collector. It also stores session replay from
 on request. Install the command or pull the image:
 
 ```sh
-go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.7.0
-docker pull ghcr.io/libo11y/o11yrum-gateway:0.7.0
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.7.1
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.7.1
 ```
 
 [`go/o11yrum/README.md`](go/o11yrum/README.md) covers configuration and

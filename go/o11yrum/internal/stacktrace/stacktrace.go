@@ -4,7 +4,6 @@ package stacktrace
 
 import (
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -29,16 +28,6 @@ type Trace struct {
 	Frames []Frame
 }
 
-var (
-	// v8Frame matches "at fn (url:line:col)" and "at url:line:col", with
-	// the column optional.
-	v8Frame = regexp.MustCompile(`^at (?:(?:async )?(?:new )?(.*?) \()?(.+?):(\d+)(?::(\d+))?\)?$`)
-	// geckoFrame matches "fn@url:line:col", with fn and col optional.
-	geckoFrame = regexp.MustCompile(`^(.*?)@(.+?):(\d+)(?::(\d+))?$`)
-	// v8Other matches any other V8 frame, such as "at Array.map (<anonymous>)".
-	v8Other = regexp.MustCompile(`^at `)
-)
-
 // Parse reads a stack trace, keeping at most maxFrames frames (no limit
 // when maxFrames is zero or less). It never fails: a line it does not
 // recognise becomes part of the header when no frame came before it, and
@@ -55,15 +44,15 @@ func Parse(s string, maxFrames int) Trace {
 		if maxFrames > 0 && len(t.Frames) == maxFrames {
 			break
 		}
-		if m := v8Frame.FindStringSubmatch(body); m != nil {
-			t.Frames = append(t.Frames, Frame{Function: m[1], URL: m[2], Line: atoi(m[3]), Column: atoi(m[4]), Raw: line})
+		if m, ok := matchV8(body); ok {
+			t.Frames = append(t.Frames, m.frame(line))
 			continue
 		}
-		if m := geckoFrame.FindStringSubmatch(body); m != nil {
-			t.Frames = append(t.Frames, Frame{Function: m[1], URL: m[2], Line: atoi(m[3]), Column: atoi(m[4]), Raw: line})
+		if m, ok := matchGecko(body); ok {
+			t.Frames = append(t.Frames, m.frame(line))
 			continue
 		}
-		if v8Other.MatchString(body) || len(t.Frames) > 0 {
+		if strings.HasPrefix(body, "at ") || len(t.Frames) > 0 {
 			t.Frames = append(t.Frames, Frame{Raw: line})
 			continue
 		}
