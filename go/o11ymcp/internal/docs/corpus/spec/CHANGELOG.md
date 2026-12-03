@@ -8,7 +8,10 @@ at its schema URL.
 
 ## [Unreleased]
 
-Spec 1.4.0. Its schema URL is `https://schemas.o11y.ing/libo11y/1.4.0`.
+## [1.4.0] - 2026-12-03
+
+Tagged `spec/v1.4.0`. Its schema file is served at
+`https://schemas.o11y.ing/libo11y/1.4.0`.
 
 ### Added
 

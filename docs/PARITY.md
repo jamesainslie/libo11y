@@ -59,7 +59,7 @@ capabilities row by row. All three pass the full shared `conformance/` suite
 (instance-id, endpoint-sanitize, PII hash, and all 46 application registry
 cases).
 
-The matrix describes the latest releases: `go/v0.5.1`, `ts/v0.6.0`,
+The matrix describes the latest releases: `go/v0.6.0`, `ts/v0.6.0`,
 `zig/v0.2.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.2.0`.
 
 A status describes how a capability is designed and built. It does not say

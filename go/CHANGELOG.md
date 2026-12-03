@@ -8,6 +8,18 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
+### Added
+
+- `spec`: the spec 1.4.0 names for native crashes and hangs:
+  `spec.RUMErrorBinaryImagesKey`, `spec.RUMErrorSignalKey` and
+  `spec.RUMErrorHangDurationKey`, with their attribute helpers.
+  `o11y.rum.error.binary_images` is classified internal, and
+  `o11y.rum.error.signal` and `o11y.rum.error.hang_duration` public.
+  `spec.SchemaURL` and `spec.SpecVersion` name spec 1.4.0, so every
+  resource carries the spec 1.4.0 schema URL.
+
 ## [0.5.1] - 2026-11-29
 
 ### Fixed
@@ -764,7 +776,8 @@ tracking one of those commits can see what moved.
   GO-2026-6599, GO-2026-6600), `net/url` (GO-2026-6218), and
   `encoding/asn1` (GO-2026-5972).
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/go/v0.5.1...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/v0.6.0...HEAD
+[0.6.0]: https://github.com/libo11y/libo11y/compare/go/v0.5.1...go/v0.6.0
 [0.5.1]: https://github.com/libo11y/libo11y/compare/go/v0.5.0...go/v0.5.1
 [0.5.0]: https://github.com/libo11y/libo11y/compare/go/v0.4.0...go/v0.5.0
 [0.4.0]: https://github.com/libo11y/libo11y/compare/go/v0.3.0...go/v0.4.0

@@ -4,8 +4,8 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "b9d2e28e8735d7558d694aadceee850e5d9accf43644c9939224b28660c30ee0",
-      "bytes": 38292
+      "sha256": "7c3d82cf71fbd04b7323cd4a5ebe9fa281ea1f20ae2b282995a3bb3024dd7c7c",
+      "bytes": 38288
     },
     {
       "path": "agents/skills/libo11y-contributing/SKILL.md",
@@ -32,14 +32,14 @@
       "path": "agents/skills/libo11y-contributing/references/releases.md",
       "title": "Releases and Tag Routes",
       "category": "skill",
-      "sha256": "01cb23edb74e3de566ab073667fe0b56a931523b23b33f5ff55384f53f84d4e6",
+      "sha256": "9567e9f4076e4945cfbfd5b2acb35f50e3eef590624f833dd0dbd166d31e8672",
       "bytes": 4110
     },
     {
       "path": "agents/skills/libo11y-contributing/references/repo-map.md",
       "title": "Repository Map",
       "category": "skill",
-      "sha256": "7a720826a26e56f44b207b18767bedb93772fd25462bfd054c0d3b6457f31191",
+      "sha256": "9e5720d31b45fc4b2b238126f6a7030ea2c086273a8886cbe1c3c6fde583a2a2",
       "bytes": 4999
     },
     {
@@ -60,14 +60,14 @@
       "path": "agents/skills/libo11y/references/concepts.md",
       "title": "libo11y Concepts and Data Model",
       "category": "skill",
-      "sha256": "1a339e6aa46af813dbbf9e71cb194063fd0ef3deaa66605844a472be5e6277af",
+      "sha256": "67a860f49602f107c7761c49d07755c532950821e313da16d4b754b392bf8ed7",
       "bytes": 11169
     },
     {
       "path": "agents/skills/libo11y/references/conventions.md",
       "title": "Conventions, Sensitivity, and Application Attribute Registries",
       "category": "skill",
-      "sha256": "165f210ebcaff306687984be4e933eb329160752108a87c18e5c36ae0f18d6f7",
+      "sha256": "6ed014ac370356fa7275fcd6bc6e592589b25fe257810bf9c2d3438555917acb",
       "bytes": 7974
     },
     {
@@ -95,7 +95,7 @@
       "path": "agents/skills/libo11y/references/platforms/go.md",
       "title": "Go (`github.com/libo11y/libo11y/go`)",
       "category": "skill",
-      "sha256": "5c02d7475512b8181c69ff3e60d91bfb41f18aed24110aff87a4d2ce4a36bdd4",
+      "sha256": "eadc11af1bbea2972b658cd6541736925170f914064bc83b090f4a94539de937",
       "bytes": 5492
     },
     {
@@ -270,7 +270,7 @@
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "5b93b8f48354103f265a13afe75e23587e84f4e9d7d19a4423510b6fd7c161c2",
+      "sha256": "53acace25130927558ed84b4c54ea303b61ff73707913258f5614661608a8fac",
       "bytes": 59760
     },
     {
@@ -284,7 +284,7 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "7eb2d242d2c76c43967553a17d3370aee6fdf74308f2268b5767086795cab165",
+      "sha256": "70dc60f1a7b8b5ed974c3170d2d8ffbc3e2642a6b5b4a91c233c039c5339979c",
       "bytes": 135275
     },
     {
@@ -298,8 +298,8 @@
       "path": "docs/SPEC.md",
       "title": "The libo11y telemetry specification",
       "category": "docs",
-      "sha256": "45b27d0d9e70491161306876a5701ec7bbd2f67a763ef5bd369655b81f042321",
-      "bytes": 37054
+      "sha256": "fb53ef5a0e8b7ad6b9927a5013a2387b323ca5651876faa1e957271a23a87943",
+      "bytes": 37112
     },
     {
       "path": "docs/taxonomy/resource.md",
@@ -319,7 +319,7 @@
       "path": "go/README.md",
       "title": "libo11y for Go",
       "category": "readme",
-      "sha256": "905172013aa6cff16dd6ac40b337b3a4b0a89a966e928240e632ddeec3f522eb",
+      "sha256": "db55473f7c511909e4c6c8aaf6eb578fb22780ec9a0308f666922ad7438c84b4",
       "bytes": 43480
     },
     {
@@ -333,7 +333,7 @@
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "f4660ed028aad8c15134cffa216021d0cbb8b2092262a469dd1f9d7df226586e",
+      "sha256": "8f2a1805521efa1b1def4bad1075e129753f544567a96df7706db1d7793f881c",
       "bytes": 38282
     },
     {
@@ -382,8 +382,8 @@
       "path": "spec/CHANGELOG.md",
       "title": "Changelog",
       "category": "spec",
-      "sha256": "87ae9e6b69ee91a7eebc21fa5e5abc417ab5272f44f8f5795b122a34e6020003",
-      "bytes": 4245
+      "sha256": "8635d956586eb263f3758557c4b6122dbe0da3e5596db7ddd91701ca1f2243eb",
+      "bytes": 4291
     },
     {
       "path": "spec/schemas/1.0.0",

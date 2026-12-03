@@ -182,10 +182,10 @@ for libo11y RUM.
 ## Installation (Go)
 
 ```sh
-go get github.com/libo11y/libo11y/go@v0.5.1
-go get github.com/libo11y/libo11y/go/o11ygin@v0.5.1       # only for Gin
-go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.1   # only for Connect
-go get github.com/libo11y/libo11y/go/o11ysql@v0.5.1       # only for database/sql
+go get github.com/libo11y/libo11y/go@v0.6.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.6.0       # only for Gin
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.6.0   # only for Connect
+go get github.com/libo11y/libo11y/go/o11ysql@v0.6.0       # only for database/sql
 ```
 
 The Gin, Connect, and database/sql integrations (`go/o11ygin`,
@@ -202,8 +202,8 @@ forwards it to your collector. It also stores session replay from
 on request. Install the command or pull the image:
 
 ```sh
-go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.5.2
-docker pull ghcr.io/libo11y/o11yrum-gateway:0.5.2
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.6.0
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.6.0
 ```
 
 [`go/o11yrum/README.md`](go/o11yrum/README.md) covers configuration and
@@ -216,9 +216,9 @@ alert rules as rule files and a `PrometheusRule`. Import the JSON files into
 Grafana, provision them, or install the whole pack with kustomize from the
 `libo11y-ops-vX.Y.Z.tar.gz` archive on its GitHub Release.
 
-The latest Go release, `go/v0.5.1`, implements spec 1.3.0 and stamps that
+The latest Go release, `go/v0.6.0`, implements spec 1.4.0 and stamps that
 version's schema URL on every resource. The TypeScript packages at
-`ts/v0.6.0` implement spec 1.3.0 too.
+`ts/v0.6.0` implement spec 1.3.0.
 
 ## Quick start (Go)
 
@@ -943,9 +943,9 @@ Each language and product versions independently using path-prefixed semver tags
 <!-- generated:begin releases:table -->
 | Family | Latest tag | Spec version | Status |
 |---|---|---|---|
-| `spec` | `spec/v1.3.0` | `1.3.0` | released |
-| `go` | `go/v0.5.1` | `1.3.0` | released |
-| `go/o11yrum` | `go/o11yrum/v0.5.2` | `1.3.0` | released |
+| `spec` | `spec/v1.4.0` | `1.4.0` | released |
+| `go` | `go/v0.6.0` | `1.4.0` | released |
+| `go/o11yrum` | `go/o11yrum/v0.6.0` | `1.4.0` | released |
 | `ts` | `ts/v0.4.0` | `1.3.0` | released |
 | `rust` | `rust/v0.1.0` | `1.2.0` | released |
 | `python` | `python/v0.1.0` | `1.2.0` | released |
@@ -1016,7 +1016,7 @@ Each language and product versions independently using path-prefixed semver tags
 <!-- generated:begin platforms:table -->
 | Platform | Products | Packages | Version |
 |---|---|---|---|
-| Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/libo11y/libo11y/go/o11yrum` | `0.5.1` |
+| Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/libo11y/libo11y/go/o11yrum` | `0.6.0` |
 | TypeScript (Bun and Node) (`ts-server`) | core | `@libo11y/server`, `@libo11y/core`, `@libo11y/spec`, `@libo11y/test` | `0.4.0` |
 | Browser (Web and RUM) (`browser`) | core, rum | `@libo11y/web`, `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`, `@libo11y/rum-replay`, `@libo11y/sourcemaps` | `0.4.0` |
 | Manifest V3 Browser Extension (`webext`) | core, rum | `@libo11y/webext`, `@libo11y/rum` | `0.4.0` |
@@ -1172,7 +1172,7 @@ libo11y provides one opinionated setup call per language built purely on OpenTel
 <!-- generated:begin platforms:table -->
 | Platform | Products | Packages | Version |
 |---|---|---|---|
-| Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/libo11y/libo11y/go/o11yrum` | `0.5.1` |
+| Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/libo11y/libo11y/go/o11yrum` | `0.6.0` |
 | TypeScript (Bun and Node) (`ts-server`) | core | `@libo11y/server`, `@libo11y/core`, `@libo11y/spec`, `@libo11y/test` | `0.4.0` |
 | Browser (Web and RUM) (`browser`) | core, rum | `@libo11y/web`, `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`, `@libo11y/rum-replay`, `@libo11y/sourcemaps` | `0.4.0` |
 | Manifest V3 Browser Extension (`webext`) | core, rum | `@libo11y/webext`, `@libo11y/rum` | `0.4.0` |
@@ -1270,7 +1270,7 @@ Every libo11y SDK enforces three tier-0 resource attributes at startup (`strict_
 - `service.version`: recommended; falls back to `0.0.0-unknown` when unset and no build info is available.
 - `service.instance.id`: derived deterministically as UUIDv5 from Kubernetes pod UID (or `<namespace>/<pod name>`) when present in `OTEL_RESOURCE_ATTRIBUTES`, else random UUIDv4.
 
-Every resource carries the specification schema URL (`https://schemas.o11y.ing/libo11y/1.3.0` on spec 1.3.0).
+Every resource carries the specification schema URL (`https://schemas.o11y.ing/libo11y/1.4.0` on spec 1.4.0).
 
 ## Naming rules
 
@@ -1584,11 +1584,11 @@ Requires Go 1.26+. Core and submodules (`go`, `go/o11ygin`, `go/o11yconnect`, `g
 ## Install
 
 ```sh
-go get github.com/libo11y/libo11y/go@v0.5.1
+go get github.com/libo11y/libo11y/go@v0.6.0
 # Optional submodules (match go version):
-go get github.com/libo11y/libo11y/go/o11ygin@v0.5.1
-go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.1
-go get github.com/libo11y/libo11y/go/o11ysql@v0.5.1
+go get github.com/libo11y/libo11y/go/o11ygin@v0.6.0
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.6.0
+go get github.com/libo11y/libo11y/go/o11ysql@v0.6.0
 ```
 
 ## Setup and signals
@@ -3733,7 +3733,7 @@ on Linux and macOS.
   `go/o11ygin/vX.Y.Z`, `go/o11yconnect/vX.Y.Z` and `go/o11ysql/vX.Y.Z`, all
   on the same commit, and each submodule's `go.mod` requires the parent at
   that version. `make release-check` validates the sequence for
-  `RELEASE_VERSION` (default `v0.5.1`) against a throwaway local remote;
+  `RELEASE_VERSION` (default `v0.6.0`) against a throwaway local remote;
   it never touches real refs. The default always matches the version the
   submodules require, so it moves only in a release commit.
 - To release Go version X.Y.Z: move the changelog's entries into a
@@ -4598,7 +4598,7 @@ capabilities row by row. All three pass the full shared `conformance/` suite
 (instance-id, endpoint-sanitize, PII hash, and all 46 application registry
 cases).
 
-The matrix describes the latest releases: `go/v0.5.1`, `ts/v0.6.0`,
+The matrix describes the latest releases: `go/v0.6.0`, `ts/v0.6.0`,
 `zig/v0.2.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.2.0`.
 
 A status describes how a capability is designed and built. It does not say
@@ -6498,11 +6498,11 @@ item is never renamed or removed without a major version bump.
   `make schema-published` fails unless the schema URL serves the generated
   file byte for byte, and it must pass before the tag is created.
 
-Status: spec 1.4.0 is not released yet. Spec 1.3.0 is released: its
-schema file is served at its schema URL, and the commit is tagged
-`spec/v1.3.0`. Spec 1.2.0 is tagged
-`spec/v1.2.0`, spec 1.1.0 is tagged `spec/v1.1.0`, and spec 1.0.0 is
-tagged `spec/v1.0.0` together with `go/v0.1.0`. The TypeScript packages
+Status: spec 1.4.0 is released. Its schema file is served at its schema
+URL, and the commit is tagged `spec/v1.4.0`. Spec 1.3.0 is tagged
+`spec/v1.3.0`, spec 1.2.0 is tagged `spec/v1.2.0`, spec 1.1.0 is tagged
+`spec/v1.1.0`, and spec 1.0.0 is tagged `spec/v1.0.0` together with
+`go/v0.1.0`. The Go modules implement spec 1.4.0 from `go/v0.6.0`. The TypeScript packages
 implement spec 1.3.0 from `ts/v0.3.0`, `ts/v0.4.0` included, and
 `ts/v0.2.1` implements spec 1.2.0.
 
@@ -7034,10 +7034,10 @@ and [its README](o11ysql/README.md) explains why.
 ## Installation
 
 ```sh
-go get github.com/libo11y/libo11y/go@v0.5.1
-go get github.com/libo11y/libo11y/go/o11ygin@v0.5.1       # only for Gin
-go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.1   # only for Connect
-go get github.com/libo11y/libo11y/go/o11ysql@v0.5.1       # only for database/sql
+go get github.com/libo11y/libo11y/go@v0.6.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.6.0       # only for Gin
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.6.0   # only for Connect
+go get github.com/libo11y/libo11y/go/o11ysql@v0.6.0       # only for database/sql
 ```
 
 The Gin, Connect, and database/sql integrations are separate modules
@@ -7883,13 +7883,13 @@ are in [`CHANGELOG.md`](CHANGELOG.md).
 Install the command:
 
 ```sh
-go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.5.2
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.6.0
 ```
 
 Or run the container image, built for `linux/amd64` and `linux/arm64`:
 
 ```sh
-docker pull ghcr.io/libo11y/o11yrum-gateway:0.5.2
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.6.0
 ```
 
 Each release tags the image `X.Y.Z`. A release without a `-prerelease`
@@ -7899,11 +7899,11 @@ digest. Every
 image carries build provenance, which you can check before you mirror it:
 
 ```sh
-gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.5.2 --repo libo11y/libo11y
+gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.6.0 --repo libo11y/libo11y
 ```
 
 Use the module as a library with `go get
-github.com/libo11y/libo11y/go/o11yrum@v0.5.2`. It requires
+github.com/libo11y/libo11y/go/o11yrum@v0.6.0`. It requires
 `github.com/libo11y/libo11y/go` v0.5.0 or later.
 
 ## Running the gateway

@@ -10,10 +10,10 @@ and [its README](o11ysql/README.md) explains why.
 ## Installation
 
 ```sh
-go get github.com/libo11y/libo11y/go@v0.5.1
-go get github.com/libo11y/libo11y/go/o11ygin@v0.5.1       # only for Gin
-go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.1   # only for Connect
-go get github.com/libo11y/libo11y/go/o11ysql@v0.5.1       # only for database/sql
+go get github.com/libo11y/libo11y/go@v0.6.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.6.0       # only for Gin
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.6.0   # only for Connect
+go get github.com/libo11y/libo11y/go/o11ysql@v0.6.0       # only for database/sql
 ```
 
 The Gin, Connect, and database/sql integrations are separate modules
