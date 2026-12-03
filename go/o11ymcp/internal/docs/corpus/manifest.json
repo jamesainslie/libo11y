@@ -445,8 +445,8 @@
       "path": "ts/packages/react-native/README.md",
       "title": "@libo11y/react-native",
       "category": "readme",
-      "sha256": "3a9be3bf130231a127de5881e667f1810f0a6741a171374566c8f73191cdc9c9",
-      "bytes": 4767
+      "sha256": "614ffe5e95c1f349be481eddf949b0f85690e8faa6150f309298f6d4b6d177ce",
+      "bytes": 4849
     },
     {
       "path": "ts/packages/rum-connect/README.md",
@@ -466,8 +466,8 @@
       "path": "ts/packages/rum-react-native/README.md",
       "title": "@libo11y/rum-react-native",
       "category": "readme",
-      "sha256": "51cc9edadc499060704c0a1de352040383130175592ba956db3bf030e2f10712",
-      "bytes": 18968
+      "sha256": "a8193406dc166dfa33574d812b81e8ba8ea3689544cfbed67ebb07d2c7e5d3c6",
+      "bytes": 19278
     },
     {
       "path": "ts/packages/rum-react/README.md",
