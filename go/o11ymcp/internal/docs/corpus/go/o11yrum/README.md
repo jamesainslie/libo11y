@@ -289,8 +289,9 @@ debug sections (`__zdebug_*`, or data that starts with `ZLIB`), answers
 sections repeat a name, overlap or run past the end, a universal file
 with more than 8 members or with members that overlap, a slice with more
 than one symbol table or dynamic symbol table, or whose symbol names or
-relocations are longer in all than the file, and an upload whose index
-takes longer than 2 minutes to build. These bound what one upload can
+relocations are longer in all than the file, a DWARF range list it
+cannot read, and an upload whose index takes longer than 2 minutes to
+build. These bound what one upload can
 cost to a small multiple of its size. Once it has a slot, an upload has
 2 minutes, the CLI's own timeout, to be read, indexed, stored and
 answered.
@@ -348,7 +349,9 @@ falls back to the message with digits folded.
 Symbol indexes share the source map cache and its `symbolication` limits,
 and a cache miss spends the same per-batch budget of 16 store reads. A
 batch reads each binary's index at most once, and resolves no frame
-after its 2 seconds, cached index or not. A batch keeps no index of its
+after its 2 seconds, cached index or not. It waits for an index load no
+longer than that either: the load goes on for the cache, and the frame
+is skipped. A batch keeps no index of its
 own, and one gateway reads and decodes one index at a time: a frame
 whose index is not cached while another loads is skipped. So the
 indexes in memory are those the cache holds and the one loading. A
