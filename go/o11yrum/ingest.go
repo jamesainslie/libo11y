@@ -220,7 +220,7 @@ func (h *Handler) decode(ctx context.Context, r *http.Request, sig Signal) (deco
 		return decoded{}, err
 	}
 	st := h.tel.stage(ctx, stageRead, sig)
-	raw, inflate, err := readRaw(r.Body, r.Header.Get("Content-Encoding"), h.cfg.Edge.MaxBodyBytes)
+	raw, inflate, err := readRaw(r.Body, r.Header.Get("Content-Encoding"), h.cfg.Edge.MaxBodyBytes, r.ContentLength)
 	st.end()
 	if err != nil {
 		return decoded{}, err

@@ -2,7 +2,6 @@ package o11yrum
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -466,7 +465,7 @@ func (s *OTLPSink) exportHTTP(ctx context.Context, b Batch) error {
 		return fmt.Errorf("encoding the batch: %w", err)
 	}
 	if s.gzip {
-		if body, err = gzipBytes(body); err != nil {
+		if body, err = sinkGzip.compress(body); err != nil {
 			return fmt.Errorf("compressing the batch: %w", err)
 		}
 	}
@@ -755,16 +754,4 @@ func parseHTTPPartialSuccess(sig Signal, contentType string, body []byte) (int64
 	default:
 		return 0, fmt.Errorf("signal %q is not exported", sig)
 	}
-}
-
-func gzipBytes(b []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	if _, err := zw.Write(b); err != nil {
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }
