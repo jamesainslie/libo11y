@@ -343,11 +343,13 @@ const maxOffset = 1 << 48
 // out empty ranges, any below __TEXT, such as those of functions the
 // linker removed, and any past maxOffset. Many DIEs may name one long
 // range list, so every range read, kept or not, is charged to the limit
-// at once, and the limit and context are checked after each list.
+// at once, and the limit and context are checked after each list. A list
+// debug/dwarf cannot read fails the build: reading it may have cost much
+// of its section, and other DIEs could name it again.
 func (b *builder) spans(e *dwarf.Entry) ([]span, error) {
 	ranges, err := b.d.Ranges(e)
 	if err != nil {
-		return nil, b.check(0)
+		return nil, fmt.Errorf("dsym: reading address ranges: %w", err)
 	}
 	b.held += int64(len(ranges)) * spanSize
 	if err := b.check(0); err != nil {

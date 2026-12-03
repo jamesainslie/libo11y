@@ -12,6 +12,12 @@ import (
 // starting at 0x1000.
 func sharedRanges(t *testing.T, dies, n int) *dwarf.Data {
 	t.Helper()
+	return rangesAt(t, dies, n, 0)
+}
+
+// rangesAt is sharedRanges with every DW_AT_ranges at offset off.
+func rangesAt(t *testing.T, dies, n int, off uint32) *dwarf.Data {
+	t.Helper()
 	abbrev := []byte{
 		1, 0x11, 1, 0, 0, // compile_unit, children, no attributes
 		2, 0x2e, 0, 0x55, 0x17, 0, 0, // subprogram, DW_AT_ranges sec_offset
@@ -20,7 +26,7 @@ func sharedRanges(t *testing.T, dies, n int) *dwarf.Data {
 	var body []byte
 	body = append(body, 1)
 	for range dies {
-		body = append(body, 2, 0, 0, 0, 0)
+		body = le.AppendUint32(append(body, 2), off)
 	}
 	body = append(body, 0)
 	info := le.AppendUint32(nil, uint32(2+4+1+len(body)))
@@ -83,5 +89,20 @@ func TestBuildStopsBetweenRangeLists(t *testing.T) {
 	cancel()
 	if _, err := b.spans(e); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// TestBuildRefusesARangeListItCannotRead checks a range list debug/dwarf
+// cannot read fails the build rather than being skipped: reading it may
+// have cost a whole section, and many DIEs can name it.
+func TestBuildRefusesARangeListItCannotRead(t *testing.T) {
+	b := &builder{
+		ctx: context.Background(), d: rangesAt(t, 3, 4, 1<<20),
+		strIdx: map[string]uint32{}, names: map[dwarf.Offset]string{},
+		programs: map[int64][]*dwarf.LineFile{},
+	}
+	err := b.walk()
+	if err == nil || errors.Is(err, ErrTooLarge) {
+		t.Fatalf("err %v, want a range list error", err)
 	}
 }
