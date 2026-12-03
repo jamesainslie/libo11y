@@ -221,7 +221,7 @@ export interface RumRuntime {
     breadcrumbs(): readonly string[];
     // (undocumented)
     readonly bus: RumBus;
-    emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody, time?: number): void;
+    emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody, time?: number): boolean;
     // (undocumented)
     readonly gate: RecordingGate;
     ignored(url: string): boolean;

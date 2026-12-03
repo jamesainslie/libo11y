@@ -125,9 +125,11 @@ export interface RumRuntime {
    * for upstream events such as semconv's browser.web_vital that define one. time (epoch
    * milliseconds) is when it happened, for an event of something earlier, such as a native crash a
    * later launch delivers; default now. An event with a time gets nothing current added: no
-   * session, view or user, and no addEventAttributes attributes, so attrs carry its own.
+   * session, view or user, and no addEventAttributes attributes, so attrs carry its own. Returns
+   * whether the log export pipeline took the record: false while the gate is closed, or when it
+   * was dropped before export, as by a failing attrReplacer.
    */
-  emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody, time?: number): void;
+  emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody, time?: number): boolean;
   /** Adds a hook run on every fetch and XHR client span right after it starts. */
   onRequestStart(hook: RequestStartHook): () => void;
   /** The open action's span, while one is open. Requests started meanwhile become its children. */

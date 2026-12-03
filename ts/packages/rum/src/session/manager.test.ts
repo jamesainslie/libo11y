@@ -116,6 +116,10 @@ test("recall gives an earlier process's session its decision, and never override
   m.current();
   m.recall("id-1", true);
   assert.equal(m.decide("id-1"), "drop", "an old session this context knew keeps its own");
+  for (let i = 0; i < 64; i++) m.recall(`gone-${i}`, true);
+  assert.equal(m.decide("gone-0"), "send", "recalled decisions outlast the four recent sessions");
+  m.clear();
+  assert.equal(m.decide("gone-0"), "drop", "clear forgets them");
 });
 
 test("two tabs share one session and hear retention", async () => {

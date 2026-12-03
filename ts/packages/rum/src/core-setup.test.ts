@@ -89,7 +89,7 @@ function harness(platform: "react_native" | "web" = "react_native"): Harness {
         const event = t.event.bind(t);
         t.event = (name, ...rest) => {
           emitted.push(name);
-          event(name, ...rest);
+          return event(name, ...rest);
         };
         lifecycle.subscribe({
           hide: () => atPlatformHide.push([...emitted]),

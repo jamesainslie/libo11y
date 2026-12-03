@@ -377,7 +377,7 @@ export function fakeRuntime(
     now: () => clock.now(),
     timeOrigin: performance.timeOrigin,
     emit(name, attrs = {}, ctx, body, time) {
-      if (!gate.open) return;
+      if (!gate.open) return false;
       let decorated: LogAttributes = {};
       if (time === undefined)
         for (const d of decorators) if (d.names.has(name)) decorated = { ...decorated, ...d.attrs() };
@@ -388,6 +388,7 @@ export function fakeRuntime(
         ...(body === undefined ? {} : { body }),
         ...(time === undefined ? {} : { time }),
       });
+      return true;
     },
     onRequestStart(hook) {
       requestHooks.add(hook);

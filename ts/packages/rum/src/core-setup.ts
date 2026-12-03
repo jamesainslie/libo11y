@@ -713,7 +713,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     now: deps.perfNow,
     timeOrigin: deps.timeOrigin ?? performance.timeOrigin,
     emit(name, attrs = {}, ctx, body, time) {
-      if (sdkDisabled || !gate.recording()) return;
+      if (sdkDisabled || !gate.recording()) return false;
       // An event of something earlier carries only what its caller knows of that time: the
       // session, view, user and event attributes current now may not be its own.
       const earlier = time !== undefined;
@@ -735,10 +735,8 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
         ...decorated,
         ...attrs,
       };
-      if (body === undefined) {
-        t.event(name, merged, ctx, time === undefined ? undefined : new Date(time));
-        return;
-      }
+      if (body === undefined)
+        return t.event(name, merged, ctx, time === undefined ? undefined : new Date(time));
       bodyLogger.emit({
         ...(time === undefined ? {} : { timestamp: time }),
         eventName: name,
@@ -749,6 +747,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
         // Body events report page-level values at a hide, so the span active then is unrelated.
         context: ctx ?? ROOT_CONTEXT,
       });
+      return true;
     },
     onRequestStart(hook) {
       hooks.add(hook);

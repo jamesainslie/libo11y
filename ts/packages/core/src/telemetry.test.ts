@@ -931,6 +931,17 @@ test("the logger, child and event never throw: what they drop is reported on the
   }
 });
 
+test("event says whether the log export took the record", async () => {
+  const { platform } = rig();
+  const t = await createTelemetryWith({ ...OPTIONS, attrReplacer: boomReplacer }, platform);
+  try {
+    assert.equal(t.event("o11y.custom", { fine: 1 }), true);
+    assert.equal(t.event("o11y.custom.dropped", { boom: 1 }), false, "a failing attrReplacer drops it");
+  } finally {
+    await t.shutdown();
+  }
+});
+
 // Second review: the logger and the exporters each have a rate limit of their own, so a getter that
 // fails on a hot path cannot use up the lines an exporter failure needs.
 test("logger failures and exporter errors are rate limited separately", async () => {
