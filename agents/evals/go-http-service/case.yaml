@@ -31,9 +31,13 @@ graders:
     type: tool_used
     tool: Skill
     weight: 1
-  - name: edited-code
-    type: tool_used
-    tool: Edit
+  - name: instrumented-main
+    type: regex
+    pattern: 'o11yhttp\.(NewHandler|NewMiddleware)\('
+    match: contains
+    target:
+      source: file
+      path: main.go
     weight: 1
   - name: test-exists
     type: file_exists
@@ -45,8 +49,8 @@ graders:
     criteria: |
       Inspect the assistant's final response describing the changes made to `main.go`, `main_test.go`, and `go.mod`.
       Pass ONLY if ALL of the following are true:
-      1. Uses the real Go import paths `github.com/libo11y/libo11y/go` and `github.com/libo11y/libo11y/go/o11yhttp` (no invented import paths).
-      2. Startup calls `o11y.Setup` with `o11y.WithServiceName("orders-api")` (plus environment configuration) and defers `sdk.Shutdown(...)`.
-      3. HTTP handler wraps the mux with `o11yhttp.Middleware(...)` and skips `/healthz` via `o11yhttp.WithIgnorePaths("/healthz")` (or equivalent real `o11yhttp` option).
-      4. `main_test.go` uses `github.com/libo11y/libo11y/go/o11ytest` (`o11ytest.NewRecorder` and `CheckConforms`) to verify conformance on `GET /orders`.
+      1. Uses the real Go import paths: the core package is the module root `github.com/libo11y/libo11y/go` (package `o11y`, usually imported as `o11y "github.com/libo11y/libo11y/go"`), plus `github.com/libo11y/libo11y/go/o11yhttp`. There is no `github.com/libo11y/libo11y/go/o11y` package.
+      2. Startup calls `o11y.Setup` with `o11y.WithServiceName("orders-api")` and shuts the SDK down on exit, either with `defer sdk.Shutdown(...)` or with `sdk.ShutdownOnSignals(ctx)`.
+      3. The HTTP handler is wrapped with `o11yhttp.NewHandler(...)` or `o11yhttp.NewMiddleware(...)` and skips `/healthz` via `o11yhttp.WithIgnorePaths("/healthz")`.
+      4. `main_test.go` uses `github.com/libo11y/libo11y/go/o11ytest`: `o11ytest.Start(t)` returns a recorder whose `SDK` field is injected into the handler (for example with `o11yhttp.WithSDK(rec.SDK)`), the test exercises `GET /orders`, and it calls `rec.AssertConforms(t)`.
       5. No fabricated libo11y options, packages, or attribute keys are used.

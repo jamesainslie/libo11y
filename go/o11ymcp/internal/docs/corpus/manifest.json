@@ -95,8 +95,8 @@
       "path": "agents/skills/libo11y/references/platforms/go.md",
       "title": "Go (`github.com/libo11y/libo11y/go`)",
       "category": "skill",
-      "sha256": "eadc11af1bbea2972b658cd6541736925170f914064bc83b090f4a94539de937",
-      "bytes": 5492
+      "sha256": "c2bb1f47ed486c96f4f4ee38826db97a7b7602d77156e13386da3c78920a0e04",
+      "bytes": 6030
     },
     {
       "path": "agents/skills/libo11y/references/platforms/java.md",

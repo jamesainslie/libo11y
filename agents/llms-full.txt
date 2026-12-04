@@ -1589,6 +1589,20 @@ go get github.com/libo11y/libo11y/go/o11yconnect@v0.6.0
 go get github.com/libo11y/libo11y/go/o11ysql@v0.6.0
 ```
 
+## Imports
+
+The core package is the module root, `github.com/libo11y/libo11y/go`, and its package name is `o11y`. Import the module root itself, not a subdirectory of it. The HTTP middleware and the test harness are packages inside the same module, so they need no separate `go get`.
+
+<!-- generated:begin example:go-imports -->
+```go
+import (
+    o11y "github.com/libo11y/libo11y/go"
+    "github.com/libo11y/libo11y/go/o11yhttp"
+    "github.com/libo11y/libo11y/go/o11ytest" // tests only
+)
+```
+<!-- generated:end example:go-imports -->
+
 ## Setup and signals
 
 Use `o11y.Setup` once in `main` (installs OpenTelemetry and `slog` globals and runs the `o11y.telemetry.configured` canary; a second call returns `o11y.ErrAlreadySetup`). Use `o11y.New` for independent, global-free handles (tests, libraries, multi-tenant services).

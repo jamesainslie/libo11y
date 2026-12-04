@@ -37,6 +37,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   version pinned in an install line or note.
 - The gateway skill reference no longer pins `o11yrum-gateway@v0.2.0`. It
   points to the version `platforms` reports.
+- The Go skill reference shows the import block, from a compiled example.
+  Without it, agents guessed a `go/o11y` package that does not exist.
+- The `go-http-service` eval judged answers against APIs that do not exist
+  (`o11yhttp.Middleware`, `o11ytest.NewRecorder`, `CheckConforms`). It now
+  names the real ones, and checks that `main.go` calls `o11yhttp` instead of
+  requiring the Edit tool, which failed agents that rewrote the file with
+  Write.
 - Agent evals send an OpenRouter key as `ANTHROPIC_API_KEY`. Sent as
   `ANTHROPIC_AUTH_TOKEN`, every eval run failed authentication, so the 0.1.0
   release gate stopped the release before it published binaries, the
