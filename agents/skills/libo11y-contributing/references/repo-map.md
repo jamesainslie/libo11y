@@ -28,17 +28,17 @@
 | Platform | Products | Packages | Version |
 |---|---|---|---|
 | Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/libo11y/libo11y/go/o11yrum` | `0.6.0` |
-| TypeScript (Bun and Node) (`ts-server`) | core | `@libo11y/server`, `@libo11y/core`, `@libo11y/spec`, `@libo11y/test` | `0.4.0` |
-| Browser (Web and RUM) (`browser`) | core, rum | `@libo11y/web`, `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`, `@libo11y/rum-replay`, `@libo11y/sourcemaps` | `0.4.0` |
-| Manifest V3 Browser Extension (`webext`) | core, rum | `@libo11y/webext`, `@libo11y/rum` | `0.4.0` |
-| React Native (Hermes / Expo) (`react-native`) | core, rum | `@libo11y/react-native`, `@libo11y/rum-react-native` | `0.4.0` |
-| Rust (`rust`) | core | `libo11y`, `libo11y-http`, `libo11y-reqwest`, `libo11y-tonic`, `libo11y-connect`, `libo11y-sqlx`, `libo11y-test`, `libo11y-cli` | `0.1.0` |
+| TypeScript (Bun and Node) (`ts-server`) | core | `@libo11y/server`, `@libo11y/core`, `@libo11y/spec`, `@libo11y/test` | `0.7.0` |
+| Browser (Web and RUM) (`browser`) | core, rum | `@libo11y/web`, `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`, `@libo11y/rum-replay`, `@libo11y/sourcemaps` | `0.7.0` |
+| Manifest V3 Browser Extension (`webext`) | core, rum | `@libo11y/webext`, `@libo11y/rum` | `0.7.0` |
+| React Native (Hermes / Expo) (`react-native`) | core, rum | `@libo11y/react-native`, `@libo11y/rum-react-native`, `@libo11y/rum-expo-router` | `0.7.0` |
+| Rust (`rust`) | core | `libo11y`, `libo11y-http`, `libo11y-reqwest`, `libo11y-tonic`, `libo11y-connect`, `libo11y-sqlx`, `libo11y-test`, `libo11y-cli` | `0.2.0` |
 | Python (`python`) | core | `libo11y` | `0.1.0` |
-| Java (`java`) | core | `ing.o11y:libo11y`, `ing.o11y:libo11y-spring-boot-starter`, `ing.o11y:libo11y-micrometer`, `ing.o11y:libo11y-test`, `ing.o11y:libo11y-bom` | `0.1.0` |
-| Ruby (`ruby`) | core | `libo11y` | `0.2.0` |
+| Java (`java`) | core | `ing.o11y:libo11y`, `ing.o11y:libo11y-spring-boot-starter`, `ing.o11y:libo11y-micrometer`, `ing.o11y:libo11y-test`, `ing.o11y:libo11y-bom` | `0.2.0` |
+| Ruby (`ruby`) | core | `libo11y` | `0.3.0` |
 | .NET (C#) (`dotnet`) | core | `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`, `Libo11y.Testing` | `0.1.0` |
 | C (C11) (`c`) | core | `libo11y-c` | `0.2.0` |
-| Zig (`zig`) | core | `libo11y-zig` | `0.1.0` |
+| Zig (`zig`) | core | `libo11y-zig` | `0.2.0` |
 | RUM Ops Pack (Grafana and Prometheus) (`ops`) | ops, rum | `libo11y-ops` | `0.2.0` |
 <!-- generated:end platforms:table -->
 

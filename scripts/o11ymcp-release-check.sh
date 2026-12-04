@@ -9,12 +9,12 @@
 #
 # Needs git, go and jq.
 #
-# Usage: o11ymcp-release-check.sh [VERSION]   (default v0.1.0; `make
+# Usage: o11ymcp-release-check.sh [VERSION]   (default v0.2.0; `make
 # o11ymcp-release-check` and `make release-check` pass
 # O11YMCP_RELEASE_VERSION).
 set -euo pipefail
 
-version="${1:-v0.1.0}"
+version="${1:-v0.2.0}"
 plain="${version#v}"
 module="github.com/libo11y/libo11y"
 

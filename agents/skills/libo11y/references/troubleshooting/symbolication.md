@@ -8,6 +8,19 @@ Follow this exact tool sequence first.
 2. **`symbolicate`** locally with a sample minified stack trace and your build directory (or gateway filesystem store + `service` + `version`) to verify whether the maps themselves resolve the frames.
 3. **`spec_lookup`** for `o11y.rum.app.update_id` or `o11y.rum.error.fingerprint` if checking mobile OTA or grouping keys.
 
+Use the `symbolicate` tool for the frames rather than decoding source map mappings by hand. It applies the same lookup and normalization the gateway does.
+
+## How the gateway looks up a source map
+
+The gateway keeps each source map under the object key `sourcemaps/<namespace>/<version>/<update-id>/<hash>.map`:
+
+- `<namespace>` is the gateway app's `sourcemaps.namespace`, which defaults to its `service_name`. The upload's `--service` selects the app.
+- `<version>` is the release. The upload's `--release` must equal the `service.version` the client reports.
+- `<update-id>` is the Expo Updates ID passed with `--update-id`, or `_` when there is none.
+- `<hash>` is a hash of the normalized script path. At upload time the path is `--url-prefix` joined with the file's path relative to the uploaded directory. At symbolication time the gateway takes each frame's script URL, drops the scheme, host, query and fragment, decodes escapes, and cleans the path. `~/` means the site root.
+
+A frame resolves only when all four segments match. A wrong `--url-prefix` changes the hash, a wrong `--release` changes the version segment, and a wrong `--service` puts the map under another app's namespace. Each one leaves the frames minified.
+
 ## Common root causes
 
 - **`service.version` mismatch:** the `--release` value passed to `libo11y-sourcemaps upload` MUST match the exact `service.version` resource attribute emitted by the client (`serviceVersion` in `setupRum`). If `serviceVersion` was omitted, the client emits `0.0.0-unknown`.

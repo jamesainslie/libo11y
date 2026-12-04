@@ -4,7 +4,7 @@ The RUM gateway accepts browser, extension, and mobile OTLP/HTTP JSON payloads u
 
 ## Install and container image
 
-- Go binary: `go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.2.0`
+- Go binary: `go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@vX.Y.Z`, pinned to the `go/o11yrum` version the `platforms` tool reports.
 - Container image: `ghcr.io/libo11y/o11yrum-gateway` (distroless static, numeric UID/GID `65532`, read-only root filesystem, `/healthz`, `/readyz`).
 
 ## Configuration
