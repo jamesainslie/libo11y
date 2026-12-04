@@ -1,6 +1,6 @@
 ---
 name: libo11y
-description: Use, implement, configure, query, and troubleshoot libo11y and libo11y RUM across Go, TypeScript (Bun, Node, browser, Manifest V3 extensions, React Native), Rust, Python, Java, Ruby, .NET, C, and Zig.
+description: Use, implement, configure, query, and troubleshoot libo11y and libo11y RUM across Go, TypeScript (Bun, Node, browser, Manifest V3 extensions, React Native), Rust, Python, Java, Ruby, .NET, C, and Zig. Covers OpenTelemetry setup, HTTP and database instrumentation, telemetry conventions and attribute registries, the RUM gateway (o11yrum-gateway, origins, tokens, 403s, remote config), source map and dSYM upload with @libo11y/sourcemaps, symbolicating minified or native stack traces, and the Grafana ops pack.
 ---
 
 # libo11y

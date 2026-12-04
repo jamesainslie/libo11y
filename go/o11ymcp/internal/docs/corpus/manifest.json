@@ -53,8 +53,8 @@
       "path": "agents/skills/libo11y/SKILL.md",
       "title": "libo11y",
       "category": "skill",
-      "sha256": "7be98adc9a5c11db0a9972c837953eac7de268f3c808b9c4ed49702142c9001f",
-      "bytes": 4684
+      "sha256": "5f078633da2988a75af4b8dd0d1f4e33678264d825cabb0afddfaeba086ca35d",
+      "bytes": 4994
     },
     {
       "path": "agents/skills/libo11y/references/concepts.md",
@@ -249,8 +249,8 @@
       "path": "agents/skills/libo11y/references/troubleshooting/symbolication.md",
       "title": "Troubleshooting: Stacks Do Not Symbolicate",
       "category": "skill",
-      "sha256": "eacfa95c2645695c40b70d9a9ffb99cce8b470b3bb0ce1c2a9cae754a15ee638",
-      "bytes": 2138
+      "sha256": "9216dc0e04932c35f77370947d568d1e98358f242c0145e2876f68b265347ed0",
+      "bytes": 3373
     },
     {
       "path": "agents/skills/libo11y/references/troubleshooting/trace-linking.md",

@@ -44,6 +44,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   names the real ones, and checks that `main.go` calls `o11yhttp` instead of
   requiring the Edit tool, which failed agents that rewrote the file with
   Write.
+- The consumer skill's description names the RUM gateway, source map and
+  dSYM upload, and stack symbolication, so agents load it for those tasks.
+  The symbolication reference explains how the gateway builds source map
+  object keys from namespace, release, update ID and the normalized script
+  path.
 - Agent evals send an OpenRouter key as `ANTHROPIC_API_KEY`. Sent as
   `ANTHROPIC_AUTH_TOKEN`, every eval run failed authentication, so the 0.1.0
   release gate stopped the release before it published binaries, the
