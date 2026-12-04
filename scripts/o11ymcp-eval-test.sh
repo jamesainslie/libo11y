@@ -64,4 +64,24 @@ if "$script" evaluate --raw "$tmp/regress.json" --model claude-sonnet-4-6 --runs
 	exit 1
 fi
 
+# 5. OpenRouter keys reach claude plugin eval as ANTHROPIC_API_KEY. Eval child
+#    runs reject an OpenRouter key sent as ANTHROPIC_AUTH_TOKEN with a 401.
+auth_out="$(env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL -u CLAUDE_CODE_MAX_OUTPUT_TOKENS \
+	OPENROUTER_API_KEY=sk-or-test "$script" auth-env)"
+grep -qx 'ANTHROPIC_BASE_URL=https://openrouter.ai/api' <<<"$auth_out"
+grep -qx 'ANTHROPIC_API_KEY=set' <<<"$auth_out"
+grep -qx 'ANTHROPIC_AUTH_TOKEN=unset' <<<"$auth_out"
+grep -qx 'CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192' <<<"$auth_out"
+if grep -q 'sk-or-test' <<<"$auth_out"; then
+	echo "o11ymcp-eval-test: auth-env must not print key values" >&2
+	exit 1
+fi
+
+# 6. Without OpenRouter, a direct Anthropic key passes through unchanged.
+auth_out="$(env -u OPENROUTER_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL \
+	ANTHROPIC_API_KEY=sk-ant-test "$script" auth-env)"
+grep -qx 'ANTHROPIC_BASE_URL=unset' <<<"$auth_out"
+grep -qx 'ANTHROPIC_API_KEY=set' <<<"$auth_out"
+grep -qx 'ANTHROPIC_AUTH_TOKEN=unset' <<<"$auth_out"
+
 echo "o11ymcp-eval-test: OK"
