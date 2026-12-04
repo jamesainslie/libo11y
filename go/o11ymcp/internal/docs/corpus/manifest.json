@@ -186,8 +186,8 @@
       "path": "agents/skills/libo11y/references/rum/gateway.md",
       "title": "RUM Gateway (`go/o11yrum` / `o11yrum-gateway`)",
       "category": "skill",
-      "sha256": "5c363229e319a9767d910df97fcb7496efc6d5e4df15f83900fbbfa07fdec072",
-      "bytes": 2548
+      "sha256": "ee2c464ff4e8a2ec7d1f8e13ca863abeb7f7deb936471826e77dcb737b65f264",
+      "bytes": 2614
     },
     {
       "path": "agents/skills/libo11y/references/rum/react-native.md",

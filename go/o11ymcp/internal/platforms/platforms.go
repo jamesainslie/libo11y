@@ -82,7 +82,7 @@ func Catalog() []Entry {
 				{Name: "github.com/libo11y/libo11y/go/o11ygin", Product: "core", Version: "0.6.0", SpecVersion: "1.4.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11ygin@v0.6.0", Notes: "Gin middleware"},
 				{Name: "github.com/libo11y/libo11y/go/o11yconnect", Product: "core", Version: "0.6.0", SpecVersion: "1.4.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11yconnect@v0.6.0", Notes: "Connect RPC interceptors"},
 				{Name: "github.com/libo11y/libo11y/go/o11ysql", Product: "core", Version: "0.6.0", SpecVersion: "1.4.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11ysql@v0.6.0", Notes: "database/sql connector wrapper"},
-				{Name: "github.com/libo11y/libo11y/go/o11yrum", Product: "gateway", Version: "0.8.0", SpecVersion: "1.4.0", Registry: "go", Install: "go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.6.0", Notes: "RUM gateway library, CLI and container ghcr.io/libo11y/o11yrum-gateway:0.6.0"},
+				{Name: "github.com/libo11y/libo11y/go/o11yrum", Product: "gateway", Version: "0.8.0", SpecVersion: "1.4.0", Registry: "go", Install: "go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.8.0", Notes: "RUM gateway library, CLI and container ghcr.io/libo11y/o11yrum-gateway:0.8.0"},
 			},
 		},
 		{

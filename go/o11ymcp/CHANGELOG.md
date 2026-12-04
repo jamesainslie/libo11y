@@ -32,6 +32,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `platforms` gave the `o11yrum-gateway` install line and container tag as
+  0.6.0 while reporting version 0.8.0. The drift test now also checks every
+  version pinned in an install line or note.
+- The gateway skill reference no longer pins `o11yrum-gateway@v0.2.0`. It
+  points to the version `platforms` reports.
 - Agent evals send an OpenRouter key as `ANTHROPIC_API_KEY`. Sent as
   `ANTHROPIC_AUTH_TOKEN`, every eval run failed authentication, so the 0.1.0
   release gate stopped the release before it published binaries, the
