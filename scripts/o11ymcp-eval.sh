@@ -6,6 +6,7 @@
 #       [--baseline FILE] [--waivers FILE] [--out-dir DIR]
 #   scripts/o11ymcp-eval.sh evaluate --raw FILE --model MODEL --runs N \
 #       [--release X.Y.Z] [--baseline FILE] [--waivers FILE] [--out-dir DIR]
+#   scripts/o11ymcp-eval.sh auth-env    (prints which credentials a run uses)
 #
 # Policy (docs/design/2026-11-28-libo11y-agent-tooling-design.md):
 # - Releases run each scenario 3 times and require at least 2 passing runs.
@@ -21,6 +22,7 @@ usage() {
 	cat >&2 <<'EOF'
 usage: o11ymcp-eval.sh run [--runs N] [--model MODEL] [--release X.Y.Z] [--baseline FILE] [--waivers FILE] [--out-dir DIR]
        o11ymcp-eval.sh evaluate --raw FILE --model MODEL --runs N [--release X.Y.Z] [--baseline FILE] [--waivers FILE] [--out-dir DIR]
+       o11ymcp-eval.sh auth-env
 EOF
 	exit 2
 }
@@ -235,6 +237,38 @@ cleanup_eval() {
 	fi
 }
 
+# configure_model_auth routes Claude Code through OpenRouter when
+# OPENROUTER_API_KEY is set, and otherwise leaves ANTHROPIC_API_KEY as given.
+# The OpenRouter key goes in ANTHROPIC_API_KEY, which Claude Code sends as
+# x-api-key. Sent as ANTHROPIC_AUTH_TOKEN instead, the runs that
+# `claude plugin eval` starts fail with "401 Jwt is not in the form of
+# Header.Payload.Signature", so no case is ever graded.
+configure_model_auth() {
+	if [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
+		export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-https://openrouter.ai/api}"
+		export ANTHROPIC_API_KEY="$OPENROUTER_API_KEY"
+		unset ANTHROPIC_AUTH_TOKEN
+		# OpenRouter pre-reserves credits for max_tokens; cap output tokens so
+		# judge and agent calls do not request 128k output tokens per turn.
+		export CLAUDE_CODE_MAX_OUTPUT_TOKENS="${CLAUDE_CODE_MAX_OUTPUT_TOKENS:-8192}"
+	fi
+}
+
+# cmd_auth_env prints which model credentials a run would use, by name only.
+cmd_auth_env() {
+	configure_model_auth
+	local name
+	for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN; do
+		if [[ -n "${!name:-}" ]]; then
+			echo "$name=set"
+		else
+			echo "$name=unset"
+		fi
+	done
+	echo "ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-unset}"
+	echo "CLAUDE_CODE_MAX_OUTPUT_TOKENS=${CLAUDE_CODE_MAX_OUTPUT_TOKENS:-unset}"
+}
+
 cmd_run() {
 	local runs="3" model="" release="" baseline="" waivers="$repo_root/agents/evals/waivers.json" out_dir=""
 	while (($# > 0)); do
@@ -291,18 +325,8 @@ cmd_run() {
 		printf '%s\n' "$EVAL_GATEWAY_URL" >"$tmp/agents/evals/gateway-403/gateway-url.txt"
 	fi
 
-	# Route Claude Code through OpenRouter when OPENROUTER_API_KEY is provided
-	# (with ANTHROPIC_API_KEY explicitly empty so Claude Code does not fall back
-	# to direct Anthropic auth), otherwise use ANTHROPIC_API_KEY directly.
-	if [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
-		export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-https://openrouter.ai/api}"
-		export ANTHROPIC_AUTH_TOKEN="$OPENROUTER_API_KEY"
-		export ANTHROPIC_API_KEY=""
-		# OpenRouter pre-reserves credits for max_tokens; cap output tokens so
-		# judge and agent calls do not request 128k output tokens per turn.
-		export CLAUDE_CODE_MAX_OUTPUT_TOKENS="${CLAUDE_CODE_MAX_OUTPUT_TOKENS:-8192}"
-	fi
-	if [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" || -n "${ANTHROPIC_API_KEY:-}" ]]; then
+	configure_model_auth
+	if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
 		mkdir -p "$tmp/claude-config"
 		export CLAUDE_CONFIG_DIR="$tmp/claude-config"
 	fi
@@ -350,5 +374,6 @@ shift
 case "$sub" in
 run) cmd_run "$@" ;;
 evaluate) cmd_evaluate "$@" ;;
+auth-env) cmd_auth_env ;;
 *) usage ;;
 esac
