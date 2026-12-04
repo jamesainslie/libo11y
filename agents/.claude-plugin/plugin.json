@@ -1,6 +1,6 @@
 {
   "name": "libo11y",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Consumer and contributor skills plus the libo11y MCP server for adopting, querying, and troubleshooting libo11y and libo11y RUM.",
   "author": {
     "name": "James Ainslie",

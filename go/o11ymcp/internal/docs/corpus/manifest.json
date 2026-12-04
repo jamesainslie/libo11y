@@ -32,15 +32,15 @@
       "path": "agents/skills/libo11y-contributing/references/releases.md",
       "title": "Releases and Tag Routes",
       "category": "skill",
-      "sha256": "2e69e893a223c616dceee22c0ef1f0133971f0f694cc4cc24b1da36cbe0e67c7",
+      "sha256": "4cf75a735d3cb21fc44f1af5065b7ca99d109d0cdc86e54fc6e5344d52616a1d",
       "bytes": 4110
     },
     {
       "path": "agents/skills/libo11y-contributing/references/repo-map.md",
       "title": "Repository Map",
       "category": "skill",
-      "sha256": "26abaffe6b2b854c37aa8839edfdfb09be3234bb8d5520c17bc40bb91a5b2ce6",
-      "bytes": 4999
+      "sha256": "f62fbbcfe7404d47f101bf8eb84e1ae3781b7db67996dc0a04237b3494067183",
+      "bytes": 5027
     },
     {
       "path": "agents/skills/libo11y-contributing/references/spec-changes.md",
@@ -60,8 +60,8 @@
       "path": "agents/skills/libo11y/references/concepts.md",
       "title": "libo11y Concepts and Data Model",
       "category": "skill",
-      "sha256": "dee893c97301b81af53e278c58fcdb1bc48d00c9c0814b96ae0381f4652274a6",
-      "bytes": 11169
+      "sha256": "4620122be87ed8689a8cc44710bfc72dbe056f5895cb4b966d3862687c616d93",
+      "bytes": 11197
     },
     {
       "path": "agents/skills/libo11y/references/conventions.md",
@@ -438,7 +438,7 @@
       "path": "ts/packages/mcp/README.md",
       "title": "`@libo11y/mcp`",
       "category": "readme",
-      "sha256": "a8a8b9d1bda3edf388cad66e4218bddfe26f65bae1529230047ef9a90457fa64",
+      "sha256": "d2c91dac7dfecb84e3ef37c517c58513c4b66279babdfbd98ff3085f0caf8ab1",
       "bytes": 1134
     },
     {

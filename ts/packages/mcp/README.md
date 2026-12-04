@@ -5,13 +5,13 @@ npm binary wrapper for `libo11y-mcp`, the Model Context Protocol (MCP) server fo
 ## Usage
 
 ```sh
-npx -y @libo11y/mcp@0.1.0
+npx -y @libo11y/mcp@0.2.0
 ```
 
 Flags pass straight through to `libo11y-mcp`:
 
-- `npx -y @libo11y/mcp@0.1.0 -version`
-- `npx -y @libo11y/mcp@0.1.0 --http :8080 --read-only`
+- `npx -y @libo11y/mcp@0.2.0 -version`
+- `npx -y @libo11y/mcp@0.2.0 --http :8080 --read-only`
 
 Set `LIBO11Y_MCP_BINARY=/path/to/libo11y-mcp` to override the resolved binary path during local development or testing.
 
