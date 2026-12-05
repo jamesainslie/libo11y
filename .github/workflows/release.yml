@@ -669,6 +669,7 @@ jobs:
     env:
       MODULE: ${{ needs.verify.outputs.module }}
       VERSION: ${{ needs.verify.outputs.version }}
+      DIR: ${{ needs.verify.outputs.dir }}
       # Resolve like an external consumer: the public proxy and checksum
       # database, no workspace, nothing private.
       GOPROXY: https://proxy.golang.org
@@ -700,6 +701,14 @@ jobs:
         run: |
           consumer="$(mktemp -d)"
           cd "$consumer"
+          if [[ "$DIR" == "go/o11ymcp" ]]; then
+            # o11ymcp has no root package to import. Its users install the
+            # command, so install it the same way and run it.
+            GOBIN="$consumer/bin" go install "$MODULE/cmd/libo11y-mcp@v$VERSION"
+            got="$("$consumer/bin/libo11y-mcp" -version)"
+            [[ "$got" == "v$VERSION" ]] || { echo "::error::libo11y-mcp -version printed $got, want v$VERSION"; exit 1; }
+            exit 0
+          fi
           go mod init example.com/consumer
           printf 'package main\n\nimport _ "%s"\n\nfunc main() {}\n' "$MODULE" >main.go
           go get "$MODULE@v$VERSION"
